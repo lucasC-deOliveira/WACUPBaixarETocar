@@ -11,21 +11,34 @@ internal sealed class PlayerWindow : Form
     private readonly TextBox link = new TextBox();
     private readonly TextBox destination = new TextBox();
     private readonly Button browse = new InkButton();
-    private readonly TextBox log = new TextBox();
+    private readonly LogBox log = new LogBox();
     private readonly ComboBox mode = new ComboBox();
     private readonly Button start = new InkButton();
     private readonly Button cancel = new InkButton();
     private readonly Label status = new Label();
     private readonly Button session = new InkButton();
     private readonly Button clearSession = new InkButton();
-    private string sessionPath;
+    private AppPreferences preferences = new AppPreferences();
+    private readonly bool rememberPreferences;
+    private string CurrentCookies { get { return File.Exists(preferences.CookiesPath) ? preferences.CookiesPath : null; } }
     private CancellationTokenSource worker;
     private DownloadQueue activeQueue;
     private readonly Button previous = new InkButton();
     private readonly Button next = new InkButton();
     private readonly Button pause = new InkButton();
+    private readonly CheckBox autoEq = new CheckBox();
+    private readonly Button modelImport = new InkButton();
+    private bool importingModel;
+    private readonly NotifyIcon tray = new NotifyIcon();
+    private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
+    private bool exitRequested;
     private readonly Button previewPlaylist = new InkButton();
-    private readonly ListView playlist = new ListView();
+    private readonly TrackList playlist = new TrackList();
+    private readonly ScrollRail tracksScroll = new ScrollRail(false);
+    private readonly ScrollRail titlesScroll = new ScrollRail(true);
+    private readonly ScrollRail activityScroll = new ScrollRail(false);
+    private int titleWidth;
+    private readonly Button historyButton = new InkButton();
     private readonly Label playlistCount = new Label();
     private Uri listedUrl;
     private string listedSession;
@@ -33,12 +46,21 @@ internal sealed class PlayerWindow : Form
     private int currentTrack = -1;
 
 
+    private const string InstanceMutex = @"Local\WACUPBaixarETocar.UI";
+    private const string ActivateEvent = @"Local\WACUPBaixarETocar.Ativar";
+
     [STAThread]
     private static void Main(string[] args)
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        using (var window = new PlayerWindow())
+        if ((args.Length == 1 && args[0] == "--install") ||
+            Path.GetFileNameWithoutExtension(Application.ExecutablePath).Equals("InstalarWACUPBaixarETocar", StringComparison.OrdinalIgnoreCase))
+        {
+            InstallForCurrentUser();
+            return;
+        }
+        using (var window = new PlayerWindow(args.Length == 0))
         {
             if (args.Length == 1 && args[0] == "--self-test")
             {
@@ -46,7 +68,7 @@ internal sealed class PlayerWindow : Form
                 if (!TryLink("https://youtu.be/-mh0vism1c4", out url) ||
                     TryLink("file:///C:/track.mp3", out url) ||
                     DownloadQueue.Quote("a b") != "\"a b\"" ||
-                    window.mode.Items.Count != 4 || window.mode.SelectedIndex != 3 || !Path.IsPathRooted(window.destination.Text) || !window.browse.Enabled)
+                    window.mode.Items.Count != 4 || window.mode.SelectedIndex != 2 || !Path.IsPathRooted(window.destination.Text) || !window.browse.Enabled)
                     Environment.ExitCode = 1;
                 return;
             }
@@ -61,7 +83,63 @@ internal sealed class PlayerWindow : Form
                 }
                 return;
             }
-            Application.Run(window);
+            using (var activation = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEvent))
+            using (var mutex = new Mutex(false, InstanceMutex))
+            {
+                bool acquired;
+                try { acquired = mutex.WaitOne(0); }
+                catch (AbandonedMutexException) { acquired = true; }
+                if (!acquired)
+                {
+                    activation.Set();
+                    return;
+                }
+
+                RegisteredWaitHandle listener = null;
+                try
+                {
+                    window.Shown += delegate {
+                        listener = ThreadPool.RegisterWaitForSingleObject(activation, delegate {
+                            try { window.BeginInvoke((Action)window.RestoreWindow); }
+                            catch (InvalidOperationException) { }
+                        }, null, Timeout.Infinite, false);
+                    };
+                    Application.Run(window);
+                }
+                finally
+                {
+                    if (listener != null) listener.Unregister(null);
+                    mutex.ReleaseMutex();
+                }
+            }
+        }
+    }
+
+    private static void InstallForCurrentUser()
+    {
+        try
+        {
+            var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                      "Programs", "WACUPBaixarETocar");
+            Directory.CreateDirectory(folder);
+            var target = Path.Combine(folder, "WACUPBaixarETocar.exe");
+            if (!String.Equals(Application.ExecutablePath, target, StringComparison.OrdinalIgnoreCase))
+                File.Copy(Application.ExecutablePath, target, true);
+
+            var programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            var shortcutPath = Path.Combine(programs, "WACUP Baixar e Tocar.lnk");
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+            dynamic shortcut = shell.CreateShortcut(shortcutPath);
+            shortcut.TargetPath = target;
+            shortcut.WorkingDirectory = folder;
+            shortcut.Save();
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true, WorkingDirectory = folder });
+        }
+        catch (Exception error)
+        {
+            Environment.ExitCode = 1;
+            MessageBox.Show("Não foi possível instalar o auxiliar. Se a versão instalada estiver aberta, use Sair do auxiliar na bandeja e tente novamente.\n\n" +
+                error.Message, "WACUP Baixar e Tocar", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -72,6 +150,185 @@ internal sealed class PlayerWindow : Form
     private static readonly Color Ink = ColorTranslator.FromHtml("#F4F0FA");
     private static readonly Color Muted = ColorTranslator.FromHtml("#B9AEC7");
     private static readonly Color Violet = ColorTranslator.FromHtml("#C8A4FF");
+
+
+    private sealed class ScrollRail : Control
+    {
+        private readonly bool horizontal;
+        private int maximum, page, position, dragOffset = -1;
+        internal event Action<int> ScrollTo;
+
+        internal ScrollRail(bool horizontal)
+        {
+            this.horizontal = horizontal;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+            BackColor = Field;
+            TabStop = false;
+            Cursor = Cursors.Hand;
+            if (horizontal) Height = 11; else Width = 11;
+        }
+
+        internal void UpdateRange(int value, int max, int visible)
+        {
+            int current = Math.Max(0, Math.Min(value, max));
+            if (current == position && maximum == max && page == visible) return;
+            position = current;
+            maximum = max;
+            page = visible;
+            Invalidate();
+        }
+
+        private int Extent { get { return (horizontal ? Width : Height) - 4; } }
+        private int ThumbLength { get { return Math.Min(Extent, Math.Max(19, (int)((long)Extent * page / Math.Max(1, page + maximum)))); } }
+        private int ThumbStart { get { return 2 + (int)((long)(Extent - ThumbLength) * position / Math.Max(1, maximum)); } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (maximum <= 0 || Extent < 4) return;
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            var thumb = horizontal ? new Rectangle(ThumbStart, (Height - 5) / 2, ThumbLength, 5)
+                                   : new Rectangle((Width - 5) / 2, ThumbStart, 5, ThumbLength);
+            using (var brush = new SolidBrush(Capture || ClientRectangle.Contains(PointToClient(Cursor.Position)) ? Violet : ColorTranslator.FromHtml("#756388")))
+            {
+                const int diameter = 5;
+                using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    if (horizontal)
+                    {
+                        path.AddArc(thumb.Left, thumb.Top, diameter, diameter, 90, 180);
+                        path.AddArc(thumb.Right - diameter, thumb.Top, diameter, diameter, 270, 180);
+                    }
+                    else
+                    {
+                        path.AddArc(thumb.Left, thumb.Top, diameter, diameter, 180, 180);
+                        path.AddArc(thumb.Left, thumb.Bottom - diameter, diameter, diameter, 0, 180);
+                    }
+                    path.CloseFigure();
+                    e.Graphics.FillPath(brush, path);
+                }
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || maximum <= 0) return;
+            int point = horizontal ? e.X : e.Y;
+            dragOffset = point >= ThumbStart && point < ThumbStart + ThumbLength ? point - ThumbStart : ThumbLength / 2;
+            Capture = true;
+            UpdateFromPointer(point);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (Capture && dragOffset >= 0) UpdateFromPointer(horizontal ? e.X : e.Y);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            Capture = false;
+            dragOffset = -1;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Invalidate(); }
+
+        private void UpdateFromPointer(int point)
+        {
+            if (ScrollTo == null) return;
+            int travel = Math.Max(1, Extent - ThumbLength);
+            ScrollTo(Math.Max(0, Math.Min(maximum, (int)Math.Round((point - 2 - dragOffset) * (double)maximum / travel))));
+        }
+    }
+
+    private sealed class TrackList : ListBox
+    {
+        internal int OffsetX;
+        internal int PlayingIndex = -1;
+        internal event Action ScrollChanged;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                parameters.Style &= ~0x00200000; // Use the custom rail instead of WS_VSCROLL.
+                return parameters;
+            }
+        }
+
+        internal int VisibleRows { get { return Math.Max(1, ClientSize.Height / Math.Max(1, ItemHeight)); } }
+        internal void ScrollTo(int index)
+        {
+            if (Items.Count == 0) return;
+            TopIndex = Math.Max(0, Math.Min(index, Math.Max(0, Items.Count - VisibleRows)));
+            if (ScrollChanged != null) ScrollChanged();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (Items.Count > 0) ScrollTo(TopIndex - Math.Sign(e.Delta) * 3);
+        }
+
+        protected override void OnDrawItem(DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= Items.Count) return;
+            bool active = e.Index == PlayingIndex;
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            using (var bg = new SolidBrush(active || selected ? Surface : Field)) e.Graphics.FillRectangle(bg, e.Bounds);
+            var marker = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, 28, e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, active ? "▶" : (e.Index + 1).ToString("00"), Font, marker, active ? Violet : Muted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            var area = new Rectangle(e.Bounds.X + 38, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 42), e.Bounds.Height);
+            var graphicsState = e.Graphics.Save();
+            try
+            {
+                e.Graphics.SetClip(area);
+                var title = Convert.ToString(Items[e.Index]);
+                int y = e.Bounds.Y + Math.Max(0, (e.Bounds.Height - Font.Height) / 2);
+                TextRenderer.DrawText(e.Graphics, title, Font, new Point(area.X - OffsetX, y), active ? Violet : Ink,
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
+            }
+            finally { e.Graphics.Restore(graphicsState); }
+            if (selected && Focused) e.DrawFocusRectangle();
+        }
+    }
+
+    private sealed class LogBox : TextBox
+    {
+        internal int FirstLine { get { return IsHandleCreated ? (int)SendMessage(Handle, 0x00CE, IntPtr.Zero, IntPtr.Zero) : 0; } }
+        internal int VisibleRows { get { return Math.Max(1, ClientSize.Height / Math.Max(1, Font.Height)); } }
+        internal int MaxLine { get { return IsHandleCreated ? Math.Max(0, GetLineFromCharIndex(TextLength) + 1 - VisibleRows) : 0; } }
+        internal void ScrollTo(int line)
+        {
+            int offset = Math.Max(0, Math.Min(line, MaxLine)) - FirstLine;
+            if (offset != 0) SendMessage(Handle, 0x00B6, IntPtr.Zero, (IntPtr)offset);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            ScrollTo(FirstLine - Math.Sign(e.Delta) * 3);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr w, IntPtr l);
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    private static void ApplyWindowCorners(Form window)
+    {
+        int round = 2;
+        DwmSetWindowAttribute(window.Handle, 33, ref round, sizeof(int));
+        int dark = 1;
+        DwmSetWindowAttribute(window.Handle, 20, ref dark, sizeof(int));
+    }
 
     private sealed class InkButton : Button
     {
@@ -142,20 +399,21 @@ internal sealed class PlayerWindow : Form
         return frame;
     }
 
-    private PlayerWindow()
+    private PlayerWindow(bool rememberPreferences)
     {
+        this.rememberPreferences = rememberPreferences;
         Text = "WACUP • Baixar e tocar";
         Font = new Font("Segoe UI", 10);
         AutoScaleMode = AutoScaleMode.Dpi;
         BackColor = Canvas;
         ForeColor = Ink;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(1030, 680);
-        MinimumSize = new Size(1015, 680);
+        ClientSize = new Size(1110, 720);
+        MinimumSize = new Size(1015, 720);
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(26, 22, 26, 22), ColumnCount = 2, RowCount = 3 };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 390));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 430));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
@@ -168,8 +426,8 @@ internal sealed class PlayerWindow : Form
         layout.SetColumnSpan(header, 2);
 
         var settings = new Card { Dock = DockStyle.Fill, BackColor = Canvas, Padding = new Padding(20, 17, 20, 15), Margin = new Padding(0, 0, 0, 14) };
-        var form = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Color.Transparent, ColumnCount = 1, RowCount = 10, Margin = Padding.Empty };
-        foreach (int h in new[] { 31, 23, 45, 25, 45, 25, 45, 23, 42, 39 }) form.RowStyles.Add(new RowStyle(SizeType.Absolute, h));
+        var form = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Color.Transparent, ColumnCount = 1, RowCount = 11, Margin = Padding.Empty };
+        foreach (int h in new[] { 31, 23, 45, 25, 45, 25, 45, 23, 42, 40, 39 }) form.RowStyles.Add(new RowStyle(SizeType.Absolute, h));
         settings.Controls.Add(form);
         layout.Controls.Add(settings, 0, 1);
 
@@ -203,13 +461,17 @@ internal sealed class PlayerWindow : Form
             int choice = i;
             var item = menu.Items.Add(mode.Items[i].ToString());
             item.ForeColor = Ink;
-            item.Click += delegate { mode.SelectedIndex = choice; };
+            item.Click += delegate {
+                mode.SelectedIndex = choice;
+                preferences.PlaybackMode = choice;
+                SavePreferences();
+            };
         }
         mode.SelectedIndexChanged += delegate { modeButton.Text = mode.SelectedItem.ToString() + "   ▾"; };
         mode.EnabledChanged += delegate { modeButton.Enabled = mode.Enabled; };
         modeButton.Click += delegate { menu.Show(modeButton, new Point(0, modeButton.Height)); };
         Disposed += delegate { menu.Dispose(); mode.Dispose(); };
-        mode.SelectedIndex = 3;
+        mode.SelectedIndex = 2;
         form.Controls.Add(modeButton);
 
         form.Controls.Add(Caption("Pasta de download", 9, true, Muted));
@@ -226,7 +488,12 @@ internal sealed class PlayerWindow : Form
             using (var dialog = new FolderBrowserDialog { Description = "Escolha onde salvar as músicas", ShowNewFolderButton = true })
             {
                 if (Directory.Exists(destination.Text)) dialog.SelectedPath = destination.Text;
-                if (dialog.ShowDialog(this) == DialogResult.OK) destination.Text = dialog.SelectedPath;
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    destination.Text = dialog.SelectedPath;
+                    preferences.DownloadFolder = destination.Text;
+                    SavePreferences();
+                }
             }
         };
         folderRow.Controls.Add(WrapInput(destination));
@@ -247,19 +514,45 @@ internal sealed class PlayerWindow : Form
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
-                    sessionPath = dialog.FileName;
-                    session.Text = "Trocar sessão do YouTube…";
-                    clearSession.Enabled = true;
+                    preferences.CookiesPath = dialog.FileName;
+                    RefreshCookieSelection();
+                    SavePreferences();
                 }
             }
         };
         clearSession.Click += delegate {
-            sessionPath = null;
-            session.Text = "Usar sessão do YouTube…";
-            clearSession.Enabled = false;
+            preferences.CookiesPath = null;
+            RefreshCookieSelection();
+            SavePreferences();
         };
         sessionRow.Controls.AddRange(new Control[] { session, clearSession });
         form.Controls.Add(sessionRow);
+
+        var eqRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
+        autoEq.Text = "EQ automático";
+        autoEq.ForeColor = Ink;
+        autoEq.AutoSize = true;
+        autoEq.Margin = new Padding(0, 7, 12, 0);
+        StyleButton(modelImport, AutoEqualizer.Bundled ? "Modelo v1 incluído" : AutoEqualizer.Installed ? "Modelo local v1" : "Importar modelo…", false);
+        modelImport.Size = new Size(156, 34);
+        modelImport.Margin = Padding.Empty;
+        modelImport.Enabled = !AutoEqualizer.Bundled;
+        modelImport.Click += delegate { ImportEqualizerModel(); };
+        var editPresets = new InkButton { Size = new Size(126, 34), Margin = new Padding(8, 0, 0, 0) };
+        StyleButton(editPresets, "Editar presets…", false);
+        editPresets.Click += delegate {
+            try
+            {
+                var editor = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+                Process.Start(new ProcessStartInfo(editor, DownloadQueue.Quote(AutoEqualizer.GetPresetFile())) { UseShellExecute = true });
+            }
+            catch (Exception error)
+            {
+                log.AppendText("Não foi possível abrir a configuração do EQ: " + error.Message + Environment.NewLine);
+            }
+        };
+        eqRow.Controls.AddRange(new Control[] { autoEq, modelImport, editPresets });
+        form.Controls.Add(eqRow);
 
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
         StyleButton(start, "Baixar e tocar", true);
@@ -304,25 +597,136 @@ internal sealed class PlayerWindow : Form
         log.Multiline = true;
         log.ReadOnly = true;
         log.BorderStyle = BorderStyle.None;
-        log.ScrollBars = ScrollBars.Vertical;
+        log.ScrollBars = ScrollBars.None;
         log.Dock = DockStyle.Fill;
         log.Margin = Padding.Empty;
         log.AccessibleName = "Progresso e erros";
         log.BackColor = Field;
         log.ForeColor = Muted;
         log.Font = new Font("Consolas", 9);
-        details.Controls.Add(log);
+        activityScroll.Dock = DockStyle.Right;
+        activityScroll.ScrollTo += line => {
+            log.ScrollTo(line);
+            UpdateActivityOverflow();
+        };
+        log.TextChanged += delegate { UpdateActivityOverflow(); };
+        log.Resize += delegate { UpdateActivityOverflow(); };
+        var logViewport = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Field };
+        logViewport.Controls.Add(log);
+        logViewport.Controls.Add(activityScroll);
+        details.Controls.Add(logViewport);
         activity.Controls.Add(details);
         layout.Controls.Add(activity, 0, 2);
         AddPlaylistCard(layout);
         AcceptButton = start;
+        ConfigureTray();
+        if (rememberPreferences) RestorePreferences();
+        autoEq.CheckedChanged += delegate {
+            preferences.AutomaticEq = autoEq.Checked;
+            SavePreferences();
+        };
+        HandleCreated += delegate { ApplyWindowCorners(this); };
+        var overflow = new System.Windows.Forms.Timer { Interval = 120 };
+        overflow.Tick += delegate {
+            UpdatePlaylistOverflow();
+            UpdateActivityOverflow();
+        };
+        VisibleChanged += delegate { overflow.Enabled = Visible; };
+        Disposed += delegate { overflow.Dispose(); };
+    }
+
+
+    private void RestorePreferences()
+    {
+        try
+        {
+            preferences = AppPreferences.Load(AppPreferences.FilePath);
+            if (preferences.PlaybackMode.HasValue && preferences.PlaybackMode.Value >= 0 &&
+                preferences.PlaybackMode.Value < mode.Items.Count) mode.SelectedIndex = preferences.PlaybackMode.Value;
+            if (!String.IsNullOrWhiteSpace(preferences.DownloadFolder) && Path.IsPathRooted(preferences.DownloadFolder))
+                destination.Text = preferences.DownloadFolder;
+            autoEq.Checked = preferences.AutomaticEq;
+            RefreshCookieSelection();
+            RefreshModelSelection();
+        }
+        catch (Exception error)
+        {
+            log.AppendText("Não foi possível recuperar as configurações: " + error.Message + Environment.NewLine);
+        }
+    }
+
+    private void RefreshCookieSelection()
+    {
+        bool remembered = !String.IsNullOrWhiteSpace(preferences.CookiesPath);
+        session.Text = !remembered ? "Usar sessão do YouTube…" :
+            CurrentCookies != null ? "Trocar sessão do YouTube…" : "Sessão não encontrada…";
+        clearSession.Enabled = worker == null && remembered;
+    }
+
+    private void RefreshModelSelection()
+    {
+        modelImport.Text = AutoEqualizer.Bundled ? "Modelo v1 incluído" :
+            AutoEqualizer.Installed || AutoEqualizer.HasModelFiles(preferences.ModelPath) ? "Modelo local v1" : "Importar modelo…";
+        modelImport.Enabled = !AutoEqualizer.Bundled && !importingModel && worker == null;
+    }
+
+    private void SavePreferences()
+    {
+        if (!rememberPreferences) return;
+        try { preferences.Save(AppPreferences.FilePath); }
+        catch (Exception error)
+        {
+            log.AppendText("Não foi possível salvar as configurações: " + error.Message + Environment.NewLine);
+        }
+    }
+
+    private void ConfigureTray()
+    {
+        tray.Icon = SystemIcons.Application;
+        tray.Text = "WACUP Baixar e Tocar";
+        tray.ContextMenuStrip = trayMenu;
+        trayMenu.Items.Add("Abrir auxiliar", null, delegate { RestoreWindow(); });
+        var trayPause = trayMenu.Items.Add("Pausar", null, delegate { if (pause.Enabled) TogglePause(); });
+        pause.TextChanged += delegate { trayPause.Text = pause.Text; };
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("Sair do auxiliar", null, delegate {
+            exitRequested = true;
+            Close();
+        });
+        tray.DoubleClick += delegate { RestoreWindow(); };
+        Shown += delegate { tray.Visible = true; };
+        Resize += delegate { if (WindowState == FormWindowState.Minimized) Hide(); };
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
-            if (worker == null) return;
-            e.Cancel = true;
-            RequestStop();
+            if (e.CloseReason == CloseReason.WindowsShutDown || e.CloseReason == CloseReason.TaskManagerClosing)
+            {
+                if (worker != null) worker.Cancel();
+                return;
+            }
+            if (!exitRequested && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            if (worker != null)
+            {
+                e.Cancel = true;
+                RequestStop();
+            }
+        };
+        Disposed += delegate {
+            tray.Visible = false;
+            tray.Dispose();
+            trayMenu.Dispose();
         };
     }
 
+    private void RestoreWindow()
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
 
     private static bool TryLink(string value, out Uri url)
     {
@@ -335,52 +739,212 @@ internal sealed class PlayerWindow : Form
     {
         var card = new Card { Dock = DockStyle.Fill, BackColor = Canvas, Padding = new Padding(16), Margin = new Padding(14, 0, 0, 0) };
         var content = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Color.Transparent };
-        content.RowStyles.Add(new RowStyle(SizeType.Absolute, 29));
+        content.RowStyles.Add(new RowStyle(SizeType.Absolute, 37));
         content.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        content.Controls.Add(Caption("Playlist", 13, true, Ink));
+        var titleRow = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var title = Caption("Playlist", 13, true, Ink);
+        title.Location = new Point(0, 4);
+        StyleButton(historyButton, "Histórico…", false);
+        historyButton.Dock = DockStyle.Right;
+        historyButton.Width = 103;
+        historyButton.Click += delegate { ShowHistory(); };
+        titleRow.Controls.Add(title);
+        titleRow.Controls.Add(historyButton);
+        content.Controls.Add(titleRow);
         playlistCount.Text = "Até 10 faixas";
         playlistCount.ForeColor = Muted;
         playlistCount.AutoSize = true;
         content.Controls.Add(playlistCount);
-        playlist.View = View.Details;
-        playlist.HeaderStyle = ColumnHeaderStyle.None;
         playlist.BorderStyle = BorderStyle.None;
         playlist.BackColor = Field;
         playlist.ForeColor = Ink;
         playlist.Dock = DockStyle.Fill;
-        playlist.FullRowSelect = true;
-        playlist.MultiSelect = false;
-        playlist.HideSelection = false;
+        playlist.IntegralHeight = false;
+        playlist.DrawMode = DrawMode.OwnerDrawFixed;
+        playlist.ItemHeight = 28;
         playlist.AccessibleName = "Faixas da playlist. Clique para tocar.";
         playlist.MouseClick += delegate(object sender, MouseEventArgs e) {
             if (e.Button != MouseButtons.Left) return;
-            var item = playlist.GetItemAt(e.X, e.Y);
-            if (item != null) PlayPlaylistItem(item.Index);
+            int index = playlist.IndexFromPoint(e.Location);
+            if (index >= 0) PlayPlaylistItem(index);
         };
         playlist.KeyDown += delegate(object sender, KeyEventArgs e) {
-            if (e.KeyCode != Keys.Enter || playlist.SelectedIndices.Count == 0) return;
-            e.Handled = e.SuppressKeyPress = true;
-            PlayPlaylistItem(playlist.SelectedIndices[0]);
+            if (e.KeyCode == Keys.Enter && playlist.SelectedIndex >= 0)
+            {
+                e.Handled = e.SuppressKeyPress = true;
+                PlayPlaylistItem(playlist.SelectedIndex);
+            }
+            if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right)
+            {
+                e.Handled = e.SuppressKeyPress = true;
+                ScrollTitles(playlist.OffsetX + (e.KeyCode == Keys.Left ? -65 : 65));
+            }
         };
-        playlist.Columns.Add("Número", 40);
-        playlist.Columns.Add("Faixa", 260);
-        playlist.Resize += delegate { playlist.Columns[1].Width = Math.Max(60, playlist.ClientSize.Width - 43); };
-        content.Controls.Add(playlist);
+        playlist.Resize += delegate { UpdatePlaylistOverflow(); };
+        playlist.ScrollChanged += UpdatePlaylistOverflow;
+        var titleTip = new ToolTip { AutoPopDelay = 12000, InitialDelay = 650 };
+        int hoverIndex = -1;
+        playlist.MouseMove += delegate(object sender, MouseEventArgs e) {
+            int row = playlist.IndexFromPoint(e.Location);
+            if (row == hoverIndex) return;
+            hoverIndex = row;
+            titleTip.SetToolTip(playlist, row < 0 ? null : Convert.ToString(playlist.Items[row]));
+        };
+        playlist.MouseLeave += delegate { hoverIndex = -1; titleTip.SetToolTip(playlist, null); };
+        Disposed += delegate { titleTip.Dispose(); };
+        var viewport = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Field };
+        tracksScroll.Dock = DockStyle.Right;
+        titlesScroll.Dock = DockStyle.Bottom;
+        tracksScroll.ScrollTo += playlist.ScrollTo;
+        titlesScroll.ScrollTo += ScrollTitles;
+        viewport.Controls.Add(playlist);
+        viewport.Controls.Add(tracksScroll);
+        viewport.Controls.Add(titlesScroll);
+        content.Controls.Add(viewport);
         card.Controls.Add(content);
         layout.Controls.Add(card, 1, 1);
         layout.SetRowSpan(card, 2);
+    }
+
+    private void UpdateActivityOverflow()
+    {
+        activityScroll.UpdateRange(log.FirstLine, log.MaxLine, log.VisibleRows);
+    }
+
+    private void UpdatePlaylistOverflow()
+    {
+        if (!playlist.IsHandleCreated) return;
+        int maxY = Math.Max(0, playlist.Items.Count - playlist.VisibleRows);
+        tracksScroll.UpdateRange(playlist.Items.Count == 0 ? 0 : playlist.TopIndex, maxY, playlist.VisibleRows);
+        int visible = Math.Max(1, playlist.ClientSize.Width - 42);
+        int maxX = Math.Max(0, titleWidth - visible);
+        titlesScroll.Visible = maxX > 0;
+        if (playlist.OffsetX > maxX)
+        {
+            playlist.OffsetX = maxX;
+            playlist.Invalidate();
+        }
+        titlesScroll.UpdateRange(playlist.OffsetX, maxX, visible);
+    }
+
+    private void ScrollTitles(int offset)
+    {
+        playlist.OffsetX = Math.Max(0, Math.Min(offset, titleWidth - Math.Max(1, playlist.ClientSize.Width - 42)));
+        playlist.Invalidate();
+        UpdatePlaylistOverflow();
+    }
+
+    private void ShowHistory()
+    {
+        if (worker != null) return;
+        var history = new PlaylistHistory();
+        PlaylistHistory.Entry selected = null;
+        using (var window = new Form { Text = "Histórico de playlists", Size = new Size(655, 420),
+            MinimumSize = new Size(515, 300), StartPosition = FormStartPosition.CenterParent,
+            BackColor = Canvas, ForeColor = Ink, Font = Font, ShowInTaskbar = false })
+        {
+            window.HandleCreated += delegate { ApplyWindowCorners(window); };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16), ColumnCount = 1, RowCount = 3 };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            window.Controls.Add(layout);
+            var historyStatus = Caption("Playlists tocadas", 12, true, Ink);
+            layout.Controls.Add(historyStatus);
+            var entries = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
+                MultiSelect = false, BackColor = Field, ForeColor = Ink, AccessibleName = "Histórico de playlists" };
+            entries.Columns.Add("Playlist", 415);
+            entries.Columns.Add("Última reprodução", 150);
+            entries.Resize += delegate { entries.Columns[0].Width = Math.Max(120, entries.ClientSize.Width - 165); };
+            layout.Controls.Add(entries);
+
+            var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 0), WrapContents = false };
+            var open = new InkButton { Width = 112, Height = 34 };
+            var remove = new InkButton { Width = 112, Height = 34 };
+            var close = new InkButton { Width = 90, Height = 34, DialogResult = DialogResult.Cancel };
+            StyleButton(open, "Reabrir", true);
+            StyleButton(remove, "Remover…", false);
+            StyleButton(close, "Fechar", false);
+            open.Enabled = remove.Enabled = false;
+            buttons.Controls.AddRange(new Control[] { open, remove, close });
+            layout.Controls.Add(buttons);
+            window.CancelButton = close;
+
+            Action refresh = delegate {
+                entries.Items.Clear();
+                try
+                {
+                    foreach (var record in history.List())
+                        entries.Items.Add(new ListViewItem(new[] { record.Title, record.PlayedUtc.Value.ToLocalTime().ToString("dd/MM/yyyy HH:mm") }) { Tag = record });
+                    historyStatus.Text = entries.Items.Count == 0 ? "Nenhuma playlist tocada ainda" : "Playlists tocadas";
+                }
+                catch (Exception error)
+                {
+                    historyStatus.Text = "Não foi possível abrir o histórico";
+                    log.AppendText(error.Message + Environment.NewLine);
+                }
+            };
+            Action choose = delegate {
+                if (entries.SelectedItems.Count == 0) return;
+                selected = (PlaylistHistory.Entry)entries.SelectedItems[0].Tag;
+                window.DialogResult = DialogResult.OK;
+            };
+            entries.SelectedIndexChanged += delegate { open.Enabled = remove.Enabled = entries.SelectedItems.Count == 1; };
+            entries.DoubleClick += delegate { choose(); };
+            open.Click += delegate { choose(); };
+            remove.Click += delegate {
+                if (entries.SelectedItems.Count == 0) return;
+                var record = (PlaylistHistory.Entry)entries.SelectedItems[0].Tag;
+                var decision = MessageBox.Show(window, "Remover a playlist e excluir também os MP3 baixados exclusivamente para ela?\n\n" +
+                    "Sim: excluir esses MP3 do disco.\nNão: remover a playlist e manter os MP3.\nCancelar: manter a playlist.",
+                    "Remover playlist", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                if (decision == DialogResult.Cancel) return;
+                try
+                {
+                    int deleted = history.Remove(record.Id, decision == DialogResult.Yes);
+                    Uri shown;
+                    if (TryLink(link.Text, out shown) && shown.AbsoluteUri == record.Url)
+                    {
+                        listedQueue = null;
+                        listedUrl = null;
+                        currentTrack = -1;
+                        ShowPlaylist(new string[0]);
+                        ScrollTitles(0);
+                        playlistCount.Text = "Até 10 faixas";
+                    }
+                    log.AppendText("Playlist removida. MP3 excluídos: " + deleted + "." + Environment.NewLine);
+                    refresh();
+                }
+                catch (Exception error)
+                {
+                    MessageBox.Show(window, error.Message, "Não foi possível concluir a remoção", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    refresh();
+                }
+            };
+            refresh();
+            if (window.ShowDialog(this) != DialogResult.OK || selected == null) return;
+        }
+        link.Text = selected.Url;
+        destination.Text = selected.Folder;
+        if (selected.Mode >= 1 && selected.Mode < mode.Items.Count) mode.SelectedIndex = selected.Mode;
+        StartWork(true);
     }
 
     private void ShowPlaylist(string[] titles)
     {
         playlist.BeginUpdate();
         playlist.Items.Clear();
-        for (int i = 0; i < titles.Length; i++)
-            playlist.Items.Add(new ListViewItem(new[] { (i + 1).ToString("00"), titles[i] }) { ToolTipText = titles[i] });
-        playlist.ShowItemToolTips = true;
+        titleWidth = 0;
+        foreach (string title in titles)
+        {
+            playlist.Items.Add(title);
+            titleWidth = Math.Max(titleWidth, TextRenderer.MeasureText(title, playlist.Font, Size.Empty,
+                TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + 4);
+        }
         playlist.EndUpdate();
         playlistCount.Text = titles.Length == 1 ? "1 faixa" : titles.Length + " faixas";
+        UpdatePlaylistOverflow();
         if (currentTrack >= 0 && currentTrack < titles.Length) HighlightTrack(currentTrack);
     }
 
@@ -392,9 +956,42 @@ internal sealed class PlayerWindow : Form
             return;
         }
         Uri url;
-        if (listedQueue == null || !TryLink(link.Text, out url) || !url.Equals(listedUrl) || sessionPath != listedSession) return;
+        if (listedQueue == null || !TryLink(link.Text, out url) || !url.Equals(listedUrl) || CurrentCookies != listedSession) return;
         if (mode.SelectedIndex < 2) mode.SelectedIndex = 2;
         StartWork(false, index);
+    }
+
+    private async void ImportEqualizerModel()
+    {
+        if (importingModel || AutoEqualizer.Bundled) return;
+        string selected;
+        using (var dialog = new OpenFileDialog {
+            Title = "Selecione o Discogs-EffNet v1 (.onnx). Mantenha o JSON oficial na mesma pasta.",
+            Filter = "Modelo ONNX (*.onnx)|*.onnx", CheckFileExists = true
+        })
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            selected = dialog.FileName;
+        }
+        importingModel = true;
+        modelImport.Enabled = false;
+        modelImport.Text = "Validando…";
+        try
+        {
+            await Task.Run(() => AutoEqualizer.ImportModel(selected));
+            preferences.ModelPath = selected;
+            SavePreferences();
+            log.AppendText("Discogs-EffNet v1 importado. O EQ pode analisar áudio offline." + Environment.NewLine);
+        }
+        catch (Exception error)
+        {
+            log.AppendText("Não foi possível importar o modelo: " + error.Message + Environment.NewLine);
+        }
+        finally
+        {
+            importingModel = false;
+            RefreshModelSelection();
+        }
     }
 
     private async void TogglePause()
@@ -417,15 +1014,11 @@ internal sealed class PlayerWindow : Form
     private void HighlightTrack(int index)
     {
         currentTrack = index;
-        foreach (ListViewItem item in playlist.Items)
-        {
-            item.ForeColor = item.Index == index ? Violet : Ink;
-            item.Text = item.Index == index ? "▶" : (item.Index + 1).ToString("00");
-        }
+        playlist.PlayingIndex = index;
+        playlist.Invalidate();
         if (index >= 0 && index < playlist.Items.Count)
         {
-            playlist.EnsureVisible(index);
-            playlist.TopItem = playlist.Items[index];
+            playlist.ScrollTo(index);
             var ahead = playlist.Items.Count - index - 1;
             playlistCount.Text = ahead == 1 ? "1 próxima faixa" : ahead + " próximas faixas";
         }
@@ -443,7 +1036,7 @@ internal sealed class PlayerWindow : Form
 
         var folder = destination.Text;
         int selection = mode.SelectedIndex;
-        string cookies = sessionPath;
+        string cookies = CurrentCookies;
         worker = new CancellationTokenSource();
         var token = worker.Token;
         currentTrack = -1;
@@ -465,11 +1058,15 @@ internal sealed class PlayerWindow : Form
         });
         queue.PlaylistLoaded = ((IProgress<string[]>)listed).Report;
         queue.StartIndex = index;
+        queue.AutomaticEq = autoEq.Checked;
+        queue.ModelPath = preferences.ModelPath;
+        autoEq.Enabled = modelImport.Enabled = historyButton.Enabled = false;
         queue.TrackPlaying = ((IProgress<int>)playing).Report;
         if (!listOnly && listedQueue != null && url.Equals(listedUrl) && cookies == listedSession)
         {
             queue.PreviewSources = listedQueue.PreviewSources;
             queue.PreviewNextPosition = listedQueue.PreviewNextPosition;
+            queue.PlaylistTitle = listedQueue.PlaylistTitle;
             foreach (var pair in listedQueue.Titles) queue.Titles[pair.Key] = pair.Value;
         }
         activeQueue = queue;
@@ -501,8 +1098,11 @@ internal sealed class PlayerWindow : Form
             worker.Dispose();
             worker = null;
             start.Enabled = link.Enabled = mode.Enabled = browse.Enabled = session.Enabled = previewPlaylist.Enabled = true;
-            clearSession.Enabled = sessionPath != null;
+            RefreshCookieSelection();
+            autoEq.Enabled = historyButton.Enabled = true;
+            RefreshModelSelection();
             cancel.Enabled = false;
+            if (exitRequested) Close();
         }
     }
 
