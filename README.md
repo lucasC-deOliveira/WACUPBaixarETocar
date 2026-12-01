@@ -6,10 +6,12 @@ Aplicativo de desktop para Windows que recebe links de áudio e playlists, prepa
 
 - Windows 10 versão 1809 ou posterior, ou Windows 11, de 64 bits com .NET Framework 4.8.
 - WACUP de 32 bits instalado em `C:\Program Files (x86)\WACUP`, com o executável `wacup.exe`.
-- `yt-dlp_x86.exe`, `ffmpeg.exe` e `ffprobe.exe` na pasta `%APPDATA%\WACUP\WACUP_Tools`. O aplicativo usa as cópias que já estão nessa pasta.
+- `ffmpeg.exe` e `ffprobe.exe` na pasta `%APPDATA%\WACUP\WACUP_Tools`.
 - Conexão com a internet para consultar playlists e baixar faixas que ainda não estão no computador.
 
 A interface e a lógica são escritas em C#. O aplicativo chama as ferramentas diretamente e não precisa abrir o PowerShell durante o uso. O terminal aparece abaixo apenas para compilar o projeto.
+
+O auxiliar localiza `yt-dlp.exe` ou a cópia antiga `yt-dlp_x86.exe` na pasta de ferramentas, junto ao aplicativo ou no `PATH`. Se não encontrar, baixa a versão oficial para Windows e confere o SHA-256 publicado pelo projeto antes de instalar em `%APPDATA%\WACUP\WACUP_Tools`. FFmpeg e FFprobe continuam sendo fornecidos pela instalação local do WACUP.
 
 ## Instalar no Windows
 
@@ -36,7 +38,7 @@ Nos modos sob demanda, use **Anterior** e **Próxima** no auxiliar para mudar a 
 
 ### Executar em segundo plano
 
-Minimize ou feche a janela do auxiliar para deixar a fila rodando na bandeja do Windows, perto do relógio. Dê dois cliques no ícone para reabrir. O menu do ícone também oferece **Pausar / Retomar** e **Sair do auxiliar**. Ao sair durante uma fila ativa, o auxiliar pede a interrupção da fila e aguarda a operação em andamento antes de fechar.
+Minimize ou feche a janela do auxiliar para deixar a fila rodando na bandeja do Windows, perto do relógio. Dê dois cliques no ícone para reabrir. O menu do ícone também oferece **Pausar / Retomar**, **Abrir mini player** e **Sair do auxiliar**. O mini player fica sempre visível sobre outras janelas e oferece faixa anterior, próxima, pausa e reinício da faixa. Arraste pelo cabeçalho para posicioná-lo. Durante uma playlist ativa, anterior e próxima seguem a fila do auxiliar; fora dela, controlam a playlist atual do WACUP. Ao sair durante uma fila ativa, o auxiliar pede a interrupção da fila e aguarda a operação em andamento antes de fechar.
 
 ### Fila com até 10 próximas faixas
 
@@ -83,7 +85,8 @@ O auxiliar salva a pasta de download, o modo escolhido, a opção de EQ, o tema 
 | **HTTP 429** | O YouTube limitou as solicitações. A fila interrompe novos downloads. Use o mesmo link, pasta e modo para retomar da posição salva quando o acesso voltar. |
 | **Sign in to confirm you’re not a bot** | Abra o vídeo no navegador e confirme que ele está acessível. Se estiver usando cookies, confira se o arquivo ainda representa uma sessão válida. |
 | **WACUP não abriu** | Teste o atalho **WACUP (32-bit)**. Se o próprio atalho mostrar **WACUP Core Loading Error**, o problema ocorre na inicialização do player. |
-| **Arquivo necessário ausente** | Confira o caminho mostrado no painel e os três executáveis em `WACUP_Tools`. |
+| **Não consegui preparar o yt-dlp automaticamente** | Confira a conexão com o GitHub. O painel mostra a pasta onde salvar o `yt-dlp.exe` manualmente. |
+| **Ferramenta de áudio ausente** | Restaure `ffmpeg.exe` ou `ffprobe.exe` na pasta `%APPDATA%\WACUP\WACUP_Tools`. |
 | **Fim da faixa não confirmado** | O auxiliar preserva o arquivo temporário se não conseguir confirmar a reprodução ou a remoção da entrada. Confira o WACUP e o caminho informado no painel. |
 | **A faixa já existe e foi baixada outra vez** | Confira se o arquivo local tem o ID do vídeo no nome ou um link do YouTube nos metadados e se o WACUP o reconhece na biblioteca. |
 
@@ -91,9 +94,9 @@ O catálogo de faixas e a posição das filas ficam em `%LOCALAPPDATA%\WACUPBaix
 
 ## Estrutura
 
-- [src/WacupAuxiliar.cs](src/WacupAuxiliar.cs) contém a interface Windows Forms, a seleção de pasta e sessão e o painel da playlist.
+- [src/WacupAuxiliar.cs](src/WacupAuxiliar.cs) contém a interface Windows Forms, o mini player flutuante, a seleção de pasta e sessão e o painel da playlist.
 - [src/AutoEqualizer.cs](src/AutoEqualizer.cs) contém leitura de gênero, classificação ONNX e preparação do áudio.
-- [src/DownloadQueue.cs](src/DownloadQueue.cs) contém consulta ao `yt-dlp`, catálogo, playlists, retomada e comunicação com o player.
+- [src/DownloadQueue.cs](src/DownloadQueue.cs) contém consulta ao `yt-dlp`, catálogo, playlists, retomada e controles de reprodução do player.
 - [src/AppThemes.cs](src/AppThemes.cs) contém as paletas selecionáveis da interface.
 - [assets/WACUPBaixarETocar.ico](assets/WACUPBaixarETocar.ico) é o ícone do executável, atalho e bandeja; [tools/IconGenerator.cs](tools/IconGenerator.cs) gera os tamanhos do arquivo ICO.
 

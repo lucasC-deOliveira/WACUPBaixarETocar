@@ -3,6 +3,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -15,8 +17,12 @@ internal sealed class DownloadQueue
 {
     private readonly string tools = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"WACUP\WACUP_Tools");
     private readonly string player = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"WACUP\wacup.exe");
+    private static readonly object downloaderLock = new object();
+    private const string DownloaderUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    private const string DownloaderChecksumsUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
     private readonly Func<bool> cancelled;
     private readonly Action<string> log;
+    private IntPtr mainWindow;
     internal const int PlaylistLimit = 10;
     internal Action<string[]> PlaylistLoaded;
     internal Action<int> TrackPlaying;
@@ -41,6 +47,116 @@ internal sealed class DownloadQueue
     {
         this.cancelled = cancelled;
         this.log = log;
+    }
+
+    private string EnsureDownloader()
+    {
+        lock (downloaderLock)
+        {
+            var installed = FindDownloader();
+            if (installed != null) return installed;
+
+            Directory.CreateDirectory(tools);
+            string destination = Path.Combine(tools, "yt-dlp.exe");
+            string pending = destination + "." + Guid.NewGuid().ToString("N") + ".pending";
+            try
+            {
+                log("yt-dlp não encontrado. Baixando a versão oficial para Windows…");
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                byte[] checksums = DownloadSmallFile(DownloaderChecksumsUrl, 1024 * 1024);
+                string checksum = FindOfficialChecksum(Encoding.UTF8.GetString(checksums));
+                byte[] binary = DownloadSmallFile(DownloaderUrl, 100 * 1024 * 1024);
+                if (binary.Length < 5 * 1024 * 1024 || binary[0] != (byte)'M' || binary[1] != (byte)'Z')
+                    throw new InvalidDataException("O arquivo recebido não parece ser o executável Windows do yt-dlp.");
+
+                string actual;
+                using (var sha = SHA256.Create())
+                    actual = BitConverter.ToString(sha.ComputeHash(binary)).Replace("-", "");
+                if (!String.Equals(actual, checksum, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("A verificação SHA-256 do yt-dlp não corresponde ao manifesto oficial.");
+
+                CheckCancellation();
+                File.WriteAllBytes(pending, binary);
+                if (File.Exists(destination)) File.Replace(pending, destination, null);
+                else File.Move(pending, destination);
+                log("yt-dlp oficial instalado e verificado em " + destination);
+                return destination;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error)
+            {
+                throw new InvalidOperationException(
+                    "Não consegui preparar o yt-dlp automaticamente. Verifique a conexão com o GitHub ou baixe o executável oficial e salve como " + destination + ". Detalhe: " + error.Message, error);
+            }
+            finally { if (File.Exists(pending)) File.Delete(pending); }
+        }
+    }
+
+    private string FindDownloader()
+    {
+        var candidates = new List<string> {
+            Path.Combine(tools, "yt-dlp.exe"),
+            Path.Combine(tools, "yt-dlp_x86.exe"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "yt-dlp.exe"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "yt-dlp_x86.exe"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tools", "yt-dlp.exe"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tools", "yt-dlp_x86.exe")
+        };
+        string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var folder in path.Split(Path.PathSeparator))
+        {
+            if (String.IsNullOrWhiteSpace(folder)) continue;
+            candidates.Add(Path.Combine(folder.Trim().Trim('"'), "yt-dlp.exe"));
+            candidates.Add(Path.Combine(folder.Trim().Trim('"'), "yt-dlp_x86.exe"));
+        }
+        return candidates.FirstOrDefault(IsUsableDownloader);
+    }
+
+    private static bool IsUsableDownloader(string path)
+    {
+        try
+        {
+            var file = new FileInfo(path);
+            if (!file.Exists || file.Length < 5 * 1024 * 1024) return false;
+            using (var stream = File.OpenRead(path)) return stream.ReadByte() == 'M' && stream.ReadByte() == 'Z';
+        }
+        catch { return false; }
+    }
+
+    private byte[] DownloadSmallFile(string url, int maxLength)
+    {
+        var request = (HttpWebRequest)WebRequest.Create(url);
+        request.UserAgent = "WACUPBaixarETocar/1.0";
+        request.Timeout = 45000;
+        request.ReadWriteTimeout = 45000;
+        request.AllowAutoRedirect = true;
+        using (var response = (HttpWebResponse)request.GetResponse())
+        using (var input = response.GetResponseStream())
+        using (var output = new MemoryStream())
+        {
+            if (response.ContentLength > maxLength)
+                throw new InvalidDataException("O download do yt-dlp excedeu o tamanho esperado.");
+            var buffer = new byte[65536];
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                CheckCancellation();
+                if (output.Length + read > maxLength)
+                    throw new InvalidDataException("O download do yt-dlp excedeu o tamanho esperado.");
+                output.Write(buffer, 0, read);
+            }
+            return output.ToArray();
+        }
+    }
+
+    private static string FindOfficialChecksum(string manifest)
+    {
+        foreach (string line in manifest.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var match = Regex.Match(line, @"^\s*([0-9a-fA-F]{64})\s+\*?yt-dlp\.exe\s*$");
+            if (match.Success) return match.Groups[1].Value;
+        }
+        throw new InvalidDataException("O manifesto oficial não contém o SHA-256 de yt-dlp.exe.");
     }
 
     internal bool AutomaticEq;
@@ -80,8 +196,7 @@ internal sealed class DownloadQueue
             }
             if (listOnly)
             {
-                var downloader = Path.Combine(tools, "yt-dlp_x86.exe");
-                if (!File.Exists(downloader)) throw new FileNotFoundException("yt-dlp não encontrado na instalação do WACUP.");
+                var downloader = EnsureDownloader();
                 PreviewSources = RemoveAdjacentDuplicates(ReadPlaylist(downloader, url, 1, out PreviewNextPosition));
                 if (PreviewSources.Count == 0) throw new InvalidOperationException("A playlist não contém faixas disponíveis.");
                 PublishPlaylist(PreviewSources);
@@ -142,11 +257,14 @@ internal sealed class DownloadQueue
 
     private void RunQueue(Uri url, string folder, int mode)
     {
-        var downloader = Path.Combine(tools, "yt-dlp_x86.exe");
-        foreach (var file in new[] { downloader, player, Path.Combine(tools, "ffmpeg.exe"), Path.Combine(tools, "ffprobe.exe") })
-            if (!File.Exists(file)) throw new FileNotFoundException("Arquivo necessário ausente: " + file);
+        var downloader = EnsureDownloader();
+        foreach (var file in new[] { player, Path.Combine(tools, "ffmpeg.exe"), Path.Combine(tools, "ffprobe.exe") })
+            if (!File.Exists(file))
+                throw new FileNotFoundException("Está faltando uma ferramenta necessária: " + file +
+                    ". O auxiliar procurou na pasta de ferramentas do WACUP. Instale ou restaure o arquivo e tente novamente.");
 
         var window = OpenPlayer();
+        mainWindow = window;
         equalizerWindow = window;
         IndexLibrary(folder);
         if (mode == 0)
@@ -340,9 +458,10 @@ internal sealed class DownloadQueue
                     int target = outcome == 3 || outcome == 4 ? jumpTo : outcome < 0 ? index - 1 : nextIndex;
                     followPlayer = outcome == 4;
                     if (followPlayer) log("WACUP sincronizado com a faixa " + (target + 1) + ".");
-                    if (outcome != 0 && !followPlayer)
+                    if (!followPlayer)
                     {
-                        log(outcome == 3 ? "Indo para a faixa " + (target + 1) + "." : outcome < 0 ? "Voltando à faixa anterior." : "Pulando para a próxima faixa.");
+                        if (outcome != 0)
+                            log(outcome == 3 ? "Indo para a faixa " + (target + 1) + "." : outcome < 0 ? "Voltando à faixa anterior." : "Pulando para a próxima faixa.");
                         StopPlaybackAndWait(window);
                     }
                     try
@@ -385,7 +504,7 @@ internal sealed class DownloadQueue
     private void ClearPlayerPlaylist(IntPtr window)
     {
         CheckCancellation();
-        if (ReadPlayer(window, 104, 0) != 0) SendWindow(window, 0x111, 40047, 0); // Stop.
+        if (ReadPlayer(window, 104, 0) != 0) SendPlayerMessage(window, 0x111, 40047, 0); // Stop.
         ReadPlayer(window, 101, 0); // IPC_DELETE, current playlist only.
         if (ReadPlayer(window, 124, 0) != 0)
             throw new InvalidOperationException("O WACUP não confirmou a limpeza da lista de reprodução.");
@@ -394,13 +513,19 @@ internal sealed class DownloadQueue
     private void StopPlaybackAndWait(IntPtr window)
     {
         if (ReadPlayer(window, 104, 0) != 0)
-            SendWindow(window, 0x111, 40047, 0); // WINAMP_BUTTON4.
+            SendPlayerMessage(window, 0x111, 40047, 0); // WINAMP_BUTTON4.
 
         var deadline = DateTime.UtcNow.AddSeconds(3);
         while (DateTime.UtcNow < deadline)
         {
             CheckCancellation();
-            if (ReadPlayerStatus(window, 104, 0) == 0) return;
+            if (ReadPlayerStatus(window, 104, 0) == 0)
+            {
+                // Give output plugins time to drain the previous track's buffered audio
+                // before the next /ENQPLAY command starts another decoder.
+                Thread.Sleep(300);
+                return;
+            }
             Thread.Sleep(150);
         }
         throw new InvalidOperationException("O WACUP não confirmou a parada da faixa atual; a próxima faixa não foi iniciada.");
@@ -909,19 +1034,63 @@ internal sealed class DownloadQueue
         bool running;
         var window = FindPlayerWindow(out running);
         if (window == IntPtr.Zero) return 0;
+        mainWindow = window;
 
         const int Playing = 1, Paused = 3;
-        int state = ReadPlayer(window, 104, 0);
-        if (state != Playing && state != Paused) return 0;
+        int state = ReadPlayerStatus(window, 104, 0);
+        if (state == 0)
+        {
+            SendPlayerMessage(window, 0x111, 40045, 0); // WINAMP_BUTTON2: Play.
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                Thread.Sleep(100);
+                int started = ReadPlayerStatus(window, 104, 0);
+                if (started == Playing || started == Paused) return started;
+            }
+            return 0;
+        }
+        if (state != Playing && state != Paused) return state;
 
-        SendWindow(window, 0x111, 40046, 0); // WINAMP_BUTTON3.
+        SendPlayerMessage(window, 0x111, 40046, 0); // WINAMP_BUTTON3.
         for (int attempt = 0; attempt < 5; attempt++)
         {
-            int updated = ReadPlayer(window, 104, 0);
+            int updated = ReadPlayerStatus(window, 104, 0);
             if (updated != state) return updated;
             Thread.Sleep(50);
         }
         return state;
+    }
+
+    internal int GetPlaybackState()
+    {
+        bool running;
+        var window = FindPlayerWindow(out running);
+        if (window == IntPtr.Zero) return 0;
+        mainWindow = window;
+        return ReadPlayerStatus(window, 104, 0);
+    }
+
+    internal bool NavigatePlayer(int direction)
+    {
+        bool running;
+        var window = FindPlayerWindow(out running);
+        if (window == IntPtr.Zero) return false;
+        mainWindow = window;
+        SendPlayerMessage(window, 0x111, direction < 0 ? 40044 : 40048, 0); // Previous / Next.
+        return true;
+    }
+
+    internal int RestartCurrentTrack()
+    {
+        bool running;
+        var window = FindPlayerWindow(out running);
+        if (window == IntPtr.Zero) return 0;
+        mainWindow = window;
+        int state = ReadPlayerStatus(window, 104, 0);
+        if (state == 0) return 0;
+        IntPtr result = SendPlayerMessage(window, 0x400, 0, 106); // IPC_JUMPTOTIME: seek to 0 ms.
+        if (result.ToInt64() == -1) return 0;
+        return ReadPlayerStatus(window, 104, 0);
     }
 
     private IntPtr OpenPlayer()
@@ -1012,7 +1181,7 @@ internal sealed class DownloadQueue
         return result;
     }
 
-    private static int FindPlayedIndex(Dictionary<int, Track> played, string path, int index, bool backwards)
+    private int FindPlayedIndex(Dictionary<int, Track> played, string path, int index, bool backwards)
     {
         if (String.IsNullOrEmpty(path)) return -1;
         int closest = -1;
@@ -1057,7 +1226,7 @@ internal sealed class DownloadQueue
                 {
                     if (!String.Equals(ReadPlaylistPath(window, slot), path, StringComparison.OrdinalIgnoreCase))
                         return 2;
-                    SendWindow(window, 0x111, 40047, 0);
+                    SendPlayerMessage(window, 0x111, 40047, 0);
                     return 0;
                 }
                 previousElapsed = elapsed;
@@ -1082,8 +1251,8 @@ internal sealed class DownloadQueue
             throw new InvalidOperationException("Não consegui confirmar a entrada temporária no WACUP. Arquivo preservado: " + path);
 
         if (ReadPlayer(window, 125, 0) == slot && ReadPlayer(window, 104, 0) != 0)
-            SendWindow(window, 0x111, 40047, 0); // Stop.
-        var editor = SendWindow(window, 0x400, 1, 260); // IPC_GETWND, playlist editor.
+            SendPlayerMessage(window, 0x111, 40047, 0); // Stop.
+        var editor = SendPlayerMessage(window, 0x400, 1, 260); // IPC_GETWND, playlist editor.
         if (editor == IntPtr.Zero) throw new InvalidOperationException("Editor de playlist indisponível. Arquivo preservado: " + path);
         if (ReadPlayer(window, 124, 0) != count || !String.Equals(ReadPlaylistPath(window, slot), path, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("A playlist mudou durante a remoção. Arquivo preservado: " + path);
@@ -1104,9 +1273,10 @@ internal sealed class DownloadQueue
         log("Faixa temporária removida do WACUP.");
     }
 
-    private static string ReadPlaylistPath(IntPtr window, int slot)
+    private string ReadPlaylistPath(IntPtr window, int slot)
     {
-        IntPtr pointer = SendWindow(window, 0x400, slot, 214); // IPC_GETPLAYLISTFILEW.
+        window = CurrentPlayerWindow(window);
+        IntPtr pointer = SendPlayerMessage(window, 0x400, slot, 214); // IPC_GETPLAYLISTFILEW.
         long raw = pointer.ToInt64();
         if (raw < 0 && raw >= Int32.MinValue) pointer = new IntPtr((long)unchecked((uint)raw));
         if (pointer.ToInt64() <= 1) return null;
@@ -1165,29 +1335,74 @@ internal sealed class DownloadQueue
         return result;
     }
 
-    private static int ReadPlayer(IntPtr window, int command, int argument)
+    private IntPtr CurrentPlayerWindow(IntPtr window)
     {
-        return unchecked((int)SendWindow(window, 0x400, argument, command).ToInt64());
+        return mainWindow == IntPtr.Zero ? window : mainWindow;
     }
 
-    private static int ReadPlayerStatus(IntPtr window, int command, int argument)
+    private IntPtr SendPlayerMessage(IntPtr window, uint message, int argument, int command)
     {
-        for (int attempt = 0; ; attempt++)
+        return SendWindow(CurrentPlayerWindow(window), message, argument, command);
+    }
+
+    private int ReadPlayer(IntPtr window, int command, int argument)
+    {
+        return unchecked((int)SendPlayerMessage(window, 0x400, argument, command).ToInt64());
+    }
+
+    private int ReadPlayerStatus(IntPtr window, int command, int argument)
+    {
+        Exception lastError = null;
+        for (int attempt = 0; attempt < 5; attempt++)
         {
             try { return ReadPlayer(window, command, argument); }
-            catch (InvalidOperationException)
+            catch (InvalidOperationException error)
             {
-                if (attempt >= 2) throw;
-                Thread.Sleep(100);
+                lastError = error;
+                if (attempt == 1)
+                {
+                    bool running;
+                    var replacement = FindPlayerWindow(out running);
+                    if (replacement != IntPtr.Zero) mainWindow = replacement;
+                }
+                if (attempt < 4) Thread.Sleep(250);
             }
         }
+        throw new InvalidOperationException("O WACUP não respondeu a uma consulta IPC após 5 tentativas. " +
+            (lastError == null ? "" : lastError.Message), lastError);
     }
 
     private static IntPtr SendWindow(IntPtr window, uint message, int argument, int command)
     {
         IntPtr result;
         if (SendMessageTimeout(window, message, (IntPtr)argument, (IntPtr)command, 2, 700, out result) == IntPtr.Zero)
-            throw new InvalidOperationException("O WACUP parou de responder.");
+        {
+            int error = Marshal.GetLastWin32Error();
+            string operation = message == 0x400 ? DescribeIpc(command) : message == 0x111 ? "WM_COMMAND " + argument : "mensagem " + message;
+            string reason = error == 0 ? "timeout ou janela do player substituída" :
+                "erro Win32 " + error + ": " + new System.ComponentModel.Win32Exception(error).Message;
+            throw new InvalidOperationException("O WACUP não respondeu a " + operation + " (" + reason + ").");
+        }
         return result;
+    }
+
+    private static string DescribeIpc(int command)
+    {
+        switch (command)
+        {
+            case 101: return "IPC_DELETE (limpar playlist)";
+            case 102: return "IPC_STARTPLAY (iniciar faixa)";
+            case 104: return "IPC_ISPLAYING (estado)";
+            case 105: return "IPC_GETOUTPUTTIME (posição da faixa)";
+            case 106: return "IPC_JUMPTOTIME (buscar posição)";
+            case 121: return "IPC_SETPLAYLISTPOS (selecionar faixa)";
+            case 124: return "IPC_GETLISTLENGTH (tamanho da playlist)";
+            case 125: return "IPC_GETLISTPOS (posição da playlist)";
+            case 127: return "IPC_GETEQDATA (ler equalizador)";
+            case 128: return "IPC_SETEQDATA (ajustar equalizador)";
+            case 214: return "IPC_GETPLAYLISTFILEW (ler faixa selecionada)";
+            case 260: return "IPC_GETWND (abrir editor da playlist)";
+            default: return "IPC " + command;
+        }
     }
 }

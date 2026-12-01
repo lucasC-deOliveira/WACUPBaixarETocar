@@ -35,8 +35,10 @@ internal sealed class PlayerWindow : Form
     private bool exitRequested;
     private readonly Button previewPlaylist = new InkButton();
     private readonly Button themeButton = new InkButton();
+    private readonly Button miniPlayerButton = new InkButton();
     private readonly ContextMenuStrip themeMenu = new ContextMenuStrip();
     private ContextMenuStrip modeMenu;
+    private MiniPlayerWindow miniPlayer;
     private readonly TrackList playlist = new TrackList();
     private readonly ScrollRail tracksScroll = new ScrollRail(false);
     private readonly ScrollRail titlesScroll = new ScrollRail(true);
@@ -305,6 +307,168 @@ internal sealed class PlayerWindow : Form
         }
     }
 
+    private sealed class MiniPlayerWindow : Form
+    {
+        private readonly PlayerWindow owner;
+        private readonly Label trackTitle = new Label();
+        private readonly Button playPause = new InkButton();
+        private readonly System.Windows.Forms.Timer stateTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+        private readonly ToolTip tips = new ToolTip();
+        private Point dragStart;
+        private Point windowStart;
+        private bool dragging;
+        private bool closingForExit;
+        private bool checkingState;
+
+        internal MiniPlayerWindow(PlayerWindow owner)
+        {
+            this.owner = owner;
+            Text = "WACUP Mini Player";
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            BackColor = Canvas;
+            ForeColor = Ink;
+            Font = new Font("Segoe UI", 9);
+            ClientSize = new Size(358, 126);
+
+            var card = new Card { Dock = DockStyle.Fill, BackColor = Canvas, Padding = new Padding(13, 8, 13, 9), Margin = Padding.Empty };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Color.Transparent, Margin = Padding.Empty };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 23));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            card.Controls.Add(layout);
+            Controls.Add(card);
+
+            var header = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+            var title = Caption("WACUP  ·  PLAYER", 9, true, Accent);
+            title.Location = new Point(0, 3);
+            var close = new InkButton { Text = "×", Size = new Size(24, 22), Dock = DockStyle.Right, Margin = Padding.Empty, AccessibleName = "Ocultar mini player" };
+            StyleButton(close, "×", false);
+            close.Font = new Font("Segoe UI Symbol", 11);
+            close.Click += delegate { Hide(); };
+            header.Controls.Add(title);
+            header.Controls.Add(close);
+            header.MouseDown += BeginDrag;
+            header.MouseMove += DragWindow;
+            header.MouseUp += EndDrag;
+            title.MouseDown += BeginDrag;
+            title.MouseMove += DragWindow;
+            title.MouseUp += EndDrag;
+            layout.Controls.Add(header, 0, 0);
+
+            trackTitle.Dock = DockStyle.Fill;
+            trackTitle.AutoEllipsis = true;
+            trackTitle.TextAlign = ContentAlignment.MiddleLeft;
+            trackTitle.ForeColor = Muted;
+            trackTitle.Text = "Controles rápidos";
+            layout.Controls.Add(trackTitle, 0, 1);
+
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, FlowDirection = FlowDirection.LeftToRight, Margin = Padding.Empty, Padding = Padding.Empty, BackColor = Color.Transparent };
+            var previous = CreateControlButton("⏮", "Faixa anterior", 56);
+            var replay = CreateControlButton("↺", "Reiniciar faixa", 56);
+            playPause.AccessibleName = "Reproduzir ou pausar";
+            StyleButton(playPause, "▶", false);
+            playPause.Font = new Font("Segoe UI Symbol", 16);
+            playPause.Size = new Size(68, 38);
+            playPause.Margin = new Padding(5, 1, 5, 1);
+            var next = CreateControlButton("⏭", "Próxima faixa", 56);
+            previous.Click += delegate { owner.NavigateFromMini(-1); };
+            replay.Click += delegate { owner.RestartFromMini(); };
+            playPause.Click += delegate { owner.TogglePause(); };
+            next.Click += delegate { owner.NavigateFromMini(1); };
+            actions.Controls.AddRange(new Control[] { previous, replay, playPause, next });
+            layout.Controls.Add(actions, 0, 2);
+
+            tips.SetToolTip(previous, "Faixa anterior");
+            tips.SetToolTip(replay, "Recomeçar a faixa atual");
+            tips.SetToolTip(playPause, "Reproduzir ou pausar");
+            tips.SetToolTip(next, "Próxima faixa");
+
+            HandleCreated += delegate { ApplyWindowCorners(this); };
+            VisibleChanged += delegate {
+                stateTimer.Enabled = Visible;
+                owner.MiniPlayerVisibilityChanged(Visible);
+                if (Visible) RefreshStateSoon();
+            };
+            stateTimer.Tick += async delegate {
+                if (checkingState || !Visible) return;
+                checkingState = true;
+                try { await owner.RefreshMiniState(this); }
+                finally { checkingState = false; }
+            };
+            FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                if (!closingForExit && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    Hide();
+                }
+            };
+            Disposed += delegate { stateTimer.Dispose(); tips.Dispose(); };
+        }
+
+        private Button CreateControlButton(string glyph, string accessibleName, int width)
+        {
+            var button = new InkButton { AccessibleName = accessibleName, Size = new Size(width, 38), Margin = new Padding(5, 1, 5, 1) };
+            StyleButton(button, glyph, false);
+            button.Font = new Font("Segoe UI Symbol", 15);
+            return button;
+        }
+
+        internal void ShowNearCorner()
+        {
+            var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Location = new Point(area.Right - Width - 20, area.Bottom - Height - 20);
+            Show();
+            TopMost = true;
+            BringToFront();
+        }
+
+        internal void SetTrackTitle(string title)
+        {
+            trackTitle.Text = String.IsNullOrWhiteSpace(title) ? "Controles rápidos" : title;
+        }
+
+        internal void SetPlaybackState(int state)
+        {
+            playPause.Text = state == 1 ? "Ⅱ" : "▶";
+            playPause.AccessibleName = state == 1 ? "Pausar reprodução" : state == 3 ? "Retomar reprodução" : "Reproduzir";
+        }
+
+        internal void CloseForExit()
+        {
+            closingForExit = true;
+            stateTimer.Stop();
+            Close();
+        }
+
+        private void BeginDrag(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            dragging = true;
+            dragStart = Cursor.Position;
+            windowStart = Location;
+        }
+
+        private void DragWindow(object sender, MouseEventArgs e)
+        {
+            if (!dragging) return;
+            var cursor = Cursor.Position;
+            Location = new Point(windowStart.X + cursor.X - dragStart.X, windowStart.Y + cursor.Y - dragStart.Y);
+        }
+
+        private void EndDrag(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) dragging = false;
+        }
+
+        private async void RefreshStateSoon()
+        {
+            await owner.RefreshMiniState(this);
+        }
+    }
+
     private sealed class LogBox : TextBox
     {
         internal int FirstLine { get { return IsHandleCreated ? (int)SendMessage(Handle, 0x00CE, IntPtr.Zero, IntPtr.Zero) : 0; } }
@@ -457,14 +621,22 @@ internal sealed class PlayerWindow : Form
         var headerTitle = new FlowLayoutPanel { Dock = DockStyle.Left, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty, AutoSize = true, BackColor = Color.Transparent };
         headerTitle.Controls.Add(Caption("WACUP", 9, true, Accent));
         headerTitle.Controls.Add(Caption("Baixar e tocar", 25, true, Ink));
+        var headerActions = new TableLayoutPanel { Dock = DockStyle.Right, Width = 332, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        headerActions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
+        headerActions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 196));
+        StyleButton(miniPlayerButton, "Mini player", false);
+        miniPlayerButton.Size = new Size(126, 38);
+        miniPlayerButton.Anchor = AnchorStyles.None;
+        miniPlayerButton.Click += delegate { ToggleMiniPlayer(); };
         StyleButton(themeButton, "Tema · " + activeTheme.Name + "  ▾", false);
         themeButton.Size = new Size(188, 38);
-        themeButton.Dock = DockStyle.Right;
-        themeButton.Margin = new Padding(0, 12, 0, 0);
+        themeButton.Anchor = AnchorStyles.None;
         BuildThemeMenu();
         themeButton.Click += delegate { themeMenu.Show(themeButton, new Point(0, themeButton.Height)); };
         header.Controls.Add(headerTitle);
-        header.Controls.Add(themeButton);
+        headerActions.Controls.Add(miniPlayerButton, 0, 0);
+        headerActions.Controls.Add(themeButton, 1, 0);
+        header.Controls.Add(headerActions);
         layout.Controls.Add(header, 0, 0);
         layout.SetColumnSpan(header, 2);
 
@@ -724,6 +896,8 @@ internal sealed class PlayerWindow : Form
         var previous = activeTheme;
         if (!String.Equals(previous.Id, selected.Id, StringComparison.Ordinal))
             RecolorTree(this, previous, selected);
+        if (miniPlayer != null && !miniPlayer.IsDisposed && !String.Equals(previous.Id, selected.Id, StringComparison.Ordinal))
+            RecolorTree(miniPlayer, previous, selected);
 
         activeTheme = selected;
         Canvas = selected.Canvas;
@@ -740,6 +914,7 @@ internal sealed class PlayerWindow : Form
         ApplyMenuTheme(modeMenu);
         ApplyMenuTheme(trayMenu);
         RefreshThemeMenu();
+        if (miniPlayer != null && miniPlayer.IsHandleCreated) ApplyWindowCorners(miniPlayer);
 
         if (save)
         {
@@ -832,6 +1007,8 @@ internal sealed class PlayerWindow : Form
         trayMenu.Items.Add("Abrir auxiliar", null, delegate { RestoreWindow(); });
         var trayPause = trayMenu.Items.Add("Pausar", null, delegate { if (pause.Enabled) TogglePause(); });
         pause.TextChanged += delegate { trayPause.Text = pause.Text; };
+        var trayMini = trayMenu.Items.Add("Abrir mini player", null, delegate { ToggleMiniPlayer(); });
+        miniPlayerButton.TextChanged += delegate { trayMini.Text = miniPlayer != null && miniPlayer.Visible ? "Ocultar mini player" : "Abrir mini player"; };
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("Sair do auxiliar", null, delegate {
             exitRequested = true;
@@ -859,6 +1036,13 @@ internal sealed class PlayerWindow : Form
             }
         };
         Disposed += delegate {
+            var widget = miniPlayer;
+            miniPlayer = null;
+            if (widget != null)
+            {
+                widget.CloseForExit();
+                widget.Dispose();
+            }
             tray.Visible = false;
             tray.Dispose();
             trayMenu.Dispose();
@@ -870,6 +1054,77 @@ internal sealed class PlayerWindow : Form
         Show();
         WindowState = FormWindowState.Normal;
         Activate();
+    }
+
+    private void ToggleMiniPlayer()
+    {
+        if (miniPlayer == null || miniPlayer.IsDisposed)
+        {
+            miniPlayer = new MiniPlayerWindow(this);
+            miniPlayer.FormClosed += delegate { miniPlayer = null; miniPlayerButton.Text = "Mini player"; };
+            miniPlayer.SetTrackTitle(CurrentTrackTitle());
+        }
+        if (miniPlayer.Visible)
+        {
+            miniPlayer.Hide();
+            miniPlayerButton.Text = "Mini player";
+        }
+        else
+        {
+            miniPlayer.SetTrackTitle(CurrentTrackTitle());
+            miniPlayer.ShowNearCorner();
+            miniPlayerButton.Text = "Ocultar mini player";
+        }
+    }
+
+    private void MiniPlayerVisibilityChanged(bool visible)
+    {
+        miniPlayerButton.Text = visible ? "Ocultar mini player" : "Mini player";
+    }
+
+    private string CurrentTrackTitle()
+    {
+        return currentTrack >= 0 && currentTrack < playlist.Items.Count
+            ? Convert.ToString(playlist.Items[currentTrack]) : "Controles rápidos";
+    }
+
+    private async void NavigateFromMini(int direction)
+    {
+        try
+        {
+            if (activeQueue != null && previous.Enabled && next.Enabled)
+            {
+                activeQueue.Navigate(direction);
+                return;
+            }
+            var player = new DownloadQueue(() => false, _ => {});
+            if (!await Task.Run(() => player.NavigatePlayer(direction)))
+                log.AppendText("O WACUP não está aberto." + Environment.NewLine);
+        }
+        catch (Exception error) { log.AppendText(error.Message + Environment.NewLine); }
+    }
+
+    private async void RestartFromMini()
+    {
+        try
+        {
+            var player = activeQueue ?? new DownloadQueue(() => false, _ => {});
+            int state = await Task.Run(() => player.RestartCurrentTrack());
+            if (state == 0) log.AppendText("O WACUP não está tocando nenhuma faixa para reiniciar." + Environment.NewLine);
+            if (miniPlayer != null && !miniPlayer.IsDisposed) miniPlayer.SetPlaybackState(state);
+        }
+        catch (Exception error) { log.AppendText(error.Message + Environment.NewLine); }
+    }
+
+    private async Task RefreshMiniState(MiniPlayerWindow target)
+    {
+        try
+        {
+            var player = activeQueue ?? new DownloadQueue(() => false, _ => {});
+            int state = await Task.Run(() => player.GetPlaybackState());
+            if (miniPlayer == target && !target.IsDisposed) target.SetPlaybackState(state);
+        }
+        catch (InvalidOperationException) { }
     }
 
     private static bool TryLink(string value, out Uri url)
@@ -1146,6 +1401,7 @@ internal sealed class PlayerWindow : Form
             var queue = activeQueue ?? new DownloadQueue(() => false, _ => {});
             int state = await Task.Run(() => queue.TogglePlaybackPause());
             pause.Text = state == 3 ? "Retomar" : "Pausar";
+            if (miniPlayer != null && !miniPlayer.IsDisposed) miniPlayer.SetPlaybackState(state);
             if (state == 0) log.AppendText("O WACUP não está tocando nenhuma faixa." + Environment.NewLine);
         }
         catch (Exception error)
@@ -1158,6 +1414,7 @@ internal sealed class PlayerWindow : Form
     private void HighlightTrack(int index)
     {
         currentTrack = index;
+        if (miniPlayer != null && !miniPlayer.IsDisposed) miniPlayer.SetTrackTitle(CurrentTrackTitle());
         playlist.PlayingIndex = index;
         playlist.Invalidate();
         if (index >= 0 && index < playlist.Items.Count)
