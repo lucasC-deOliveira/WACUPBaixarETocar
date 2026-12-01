@@ -14,6 +14,7 @@ internal sealed class AppPreferences
     public string DownloadFolder { get; set; }
     public int? PlaybackMode { get; set; }
     public bool AutomaticEq { get; set; }
+    public string ThemeId { get; set; }
 
     internal static AppPreferences Load(string path)
     {

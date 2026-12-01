@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -33,6 +34,9 @@ internal sealed class PlayerWindow : Form
     private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
     private bool exitRequested;
     private readonly Button previewPlaylist = new InkButton();
+    private readonly Button themeButton = new InkButton();
+    private readonly ContextMenuStrip themeMenu = new ContextMenuStrip();
+    private ContextMenuStrip modeMenu;
     private readonly TrackList playlist = new TrackList();
     private readonly ScrollRail tracksScroll = new ScrollRail(false);
     private readonly ScrollRail titlesScroll = new ScrollRail(true);
@@ -132,6 +136,7 @@ internal sealed class PlayerWindow : Form
             dynamic shortcut = shell.CreateShortcut(shortcutPath);
             shortcut.TargetPath = target;
             shortcut.WorkingDirectory = folder;
+            shortcut.IconLocation = target + ",0";
             shortcut.Save();
             Process.Start(new ProcessStartInfo(target) { UseShellExecute = true, WorkingDirectory = folder });
         }
@@ -143,13 +148,14 @@ internal sealed class PlayerWindow : Form
         }
     }
 
-    private static readonly Color Canvas = ColorTranslator.FromHtml("#141218");
-    private static readonly Color Surface = ColorTranslator.FromHtml("#201D27");
-    private static readonly Color Field = ColorTranslator.FromHtml("#17141D");
-    private static readonly Color Edge = ColorTranslator.FromHtml("#383142");
-    private static readonly Color Ink = ColorTranslator.FromHtml("#F4F0FA");
-    private static readonly Color Muted = ColorTranslator.FromHtml("#B9AEC7");
-    private static readonly Color Violet = ColorTranslator.FromHtml("#C8A4FF");
+    private static AppTheme activeTheme = AppThemes.Find(AppThemes.DefaultId);
+    private static Color Canvas = activeTheme.Canvas;
+    private static Color Surface = activeTheme.Surface;
+    private static Color Field = activeTheme.Field;
+    private static Color Edge = activeTheme.Edge;
+    private static Color Ink = activeTheme.Ink;
+    private static Color Muted = activeTheme.Muted;
+    private static Color Accent = activeTheme.Accent;
 
 
     private sealed class ScrollRail : Control
@@ -189,7 +195,7 @@ internal sealed class PlayerWindow : Form
             e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             var thumb = horizontal ? new Rectangle(ThumbStart, (Height - 5) / 2, ThumbLength, 5)
                                    : new Rectangle((Width - 5) / 2, ThumbStart, 5, ThumbLength);
-            using (var brush = new SolidBrush(Capture || ClientRectangle.Contains(PointToClient(Cursor.Position)) ? Violet : ColorTranslator.FromHtml("#756388")))
+            using (var brush = new SolidBrush(Capture || ClientRectangle.Contains(PointToClient(Cursor.Position)) ? Accent : Edge))
             {
                 const int diameter = 5;
                 using (var path = new System.Drawing.Drawing2D.GraphicsPath())
@@ -281,7 +287,7 @@ internal sealed class PlayerWindow : Form
             bool selected = (e.State & DrawItemState.Selected) != 0;
             using (var bg = new SolidBrush(active || selected ? Surface : Field)) e.Graphics.FillRectangle(bg, e.Bounds);
             var marker = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, 28, e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, active ? "▶" : (e.Index + 1).ToString("00"), Font, marker, active ? Violet : Muted,
+            TextRenderer.DrawText(e.Graphics, active ? "▶" : (e.Index + 1).ToString("00"), Font, marker, active ? Accent : Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             var area = new Rectangle(e.Bounds.X + 38, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 42), e.Bounds.Height);
@@ -291,7 +297,7 @@ internal sealed class PlayerWindow : Form
                 e.Graphics.SetClip(area);
                 var title = Convert.ToString(Items[e.Index]);
                 int y = e.Bounds.Y + Math.Max(0, (e.Bounds.Height - Font.Height) / 2);
-                TextRenderer.DrawText(e.Graphics, title, Font, new Point(area.X - OffsetX, y), active ? Violet : Ink,
+                TextRenderer.DrawText(e.Graphics, title, Font, new Point(area.X - OffsetX, y), active ? Accent : Ink,
                     TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
             }
             finally { e.Graphics.Restore(graphicsState); }
@@ -326,7 +332,7 @@ internal sealed class PlayerWindow : Form
     {
         int round = 2;
         DwmSetWindowAttribute(window.Handle, 33, ref round, sizeof(int));
-        int dark = 1;
+        int dark = activeTheme.Dark ? 1 : 0;
         DwmSetWindowAttribute(window.Handle, 20, ref dark, sizeof(int));
     }
 
@@ -335,13 +341,32 @@ internal sealed class PlayerWindow : Form
         protected override void OnPaint(PaintEventArgs e)
         {
             var bounds = ClientRectangle;
+            int radius = Math.Max(4, (int)Math.Round(6 * DeviceDpi / 96.0));
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             var background = Enabled && ClientRectangle.Contains(PointToClient(Cursor.Position)) ? FlatAppearance.MouseOverBackColor : BackColor;
-            using (var brush = new SolidBrush(background)) e.Graphics.FillRectangle(brush, bounds);
+            using (var path = RoundedRectangle(bounds, radius))
+            using (var brush = new SolidBrush(background)) e.Graphics.FillPath(brush, path);
             if (FlatAppearance.BorderSize > 0)
-                using (var pen = new Pen(FlatAppearance.BorderColor)) e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-            TextRenderer.DrawText(e.Graphics, Text, Font, bounds, Enabled ? ForeColor : ColorTranslator.FromHtml("#948AA1"),
+            {
+                var border = RectangleF.Inflate(bounds, -0.5f, -0.5f);
+                using (var path = RoundedRectangle(Rectangle.Round(border), Math.Max(3, radius - 1)))
+                using (var pen = new Pen(FlatAppearance.BorderColor)) e.Graphics.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, bounds, Enabled ? ForeColor : Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -4, -4));
+        }
+
+        private static System.Drawing.Drawing2D.GraphicsPath RoundedRectangle(Rectangle bounds, int radius)
+        {
+            var path = new System.Drawing.Drawing2D.GraphicsPath();
+            int diameter = Math.Max(2, Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height)));
+            path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+            path.CloseFigure();
+            return path;
         }
     }
 
@@ -379,12 +404,13 @@ internal sealed class PlayerWindow : Form
     private static void StyleButton(Button button, string text, bool primary)
     {
         button.Text = text;
+        button.Tag = primary ? "primary" : "secondary";
         button.FlatStyle = FlatStyle.Flat;
-        button.BackColor = primary ? Violet : Field;
-        button.ForeColor = primary ? Canvas : Ink;
+        button.BackColor = primary ? Accent : Field;
+        button.ForeColor = primary ? activeTheme.AccentInk : Ink;
         button.FlatAppearance.BorderSize = primary ? 0 : 1;
         button.FlatAppearance.BorderColor = Edge;
-        button.FlatAppearance.MouseOverBackColor = primary ? ColorTranslator.FromHtml("#DABFFF") : Edge;
+        button.FlatAppearance.MouseOverBackColor = primary ? Lighten(Accent, 0.16) : Edge;
         button.Font = new Font("Segoe UI Semibold", 10);
         button.Cursor = Cursors.Hand;
     }
@@ -397,6 +423,14 @@ internal sealed class PlayerWindow : Form
         control.BackColor = Field;
         control.ForeColor = Ink;
         return frame;
+    }
+
+    private static Color Lighten(Color color, double amount)
+    {
+        return Color.FromArgb(
+            (int)Math.Min(255, color.R + (255 - color.R) * amount),
+            (int)Math.Min(255, color.G + (255 - color.G) * amount),
+            (int)Math.Min(255, color.B + (255 - color.B) * amount));
     }
 
     private PlayerWindow(bool rememberPreferences)
@@ -419,9 +453,18 @@ internal sealed class PlayerWindow : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
         Controls.Add(layout);
 
-        var header = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
-        header.Controls.Add(Caption("WACUP", 9, true, Violet));
-        header.Controls.Add(Caption("Baixar e tocar", 25, true, Ink));
+        var header = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Canvas };
+        var headerTitle = new FlowLayoutPanel { Dock = DockStyle.Left, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty, AutoSize = true, BackColor = Color.Transparent };
+        headerTitle.Controls.Add(Caption("WACUP", 9, true, Accent));
+        headerTitle.Controls.Add(Caption("Baixar e tocar", 25, true, Ink));
+        StyleButton(themeButton, "Tema · " + activeTheme.Name + "  ▾", false);
+        themeButton.Size = new Size(188, 38);
+        themeButton.Dock = DockStyle.Right;
+        themeButton.Margin = new Padding(0, 12, 0, 0);
+        BuildThemeMenu();
+        themeButton.Click += delegate { themeMenu.Show(themeButton, new Point(0, themeButton.Height)); };
+        header.Controls.Add(headerTitle);
+        header.Controls.Add(themeButton);
         layout.Controls.Add(header, 0, 0);
         layout.SetColumnSpan(header, 2);
 
@@ -455,11 +498,11 @@ internal sealed class PlayerWindow : Form
         mode.Items.AddRange(new object[] { "Uma faixa", "Playlist · baixar tudo", "Playlist · sob demanda", "Sob demanda · apagar depois de tocar" });
         var modeButton = new InkButton { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 8), AccessibleName = "Modo de reprodução" };
         StyleButton(modeButton, "", false);
-        var menu = new ContextMenuStrip { BackColor = Surface, ForeColor = Ink, ShowImageMargin = false };
+        modeMenu = new ContextMenuStrip { BackColor = Surface, ForeColor = Ink, ShowImageMargin = false };
         for (int i = 0; i < mode.Items.Count; i++)
         {
             int choice = i;
-            var item = menu.Items.Add(mode.Items[i].ToString());
+            var item = modeMenu.Items.Add(mode.Items[i].ToString());
             item.ForeColor = Ink;
             item.Click += delegate {
                 mode.SelectedIndex = choice;
@@ -469,8 +512,8 @@ internal sealed class PlayerWindow : Form
         }
         mode.SelectedIndexChanged += delegate { modeButton.Text = mode.SelectedItem.ToString() + "   ▾"; };
         mode.EnabledChanged += delegate { modeButton.Enabled = mode.Enabled; };
-        modeButton.Click += delegate { menu.Show(modeButton, new Point(0, modeButton.Height)); };
-        Disposed += delegate { menu.Dispose(); mode.Dispose(); };
+        modeButton.Click += delegate { modeMenu.Show(modeButton, new Point(0, modeButton.Height)); };
+        Disposed += delegate { modeMenu.Dispose(); themeMenu.Dispose(); mode.Dispose(); };
         mode.SelectedIndex = 2;
         form.Controls.Add(modeButton);
 
@@ -590,7 +633,7 @@ internal sealed class PlayerWindow : Form
         activityHeader.Controls.Add(Caption("Atividade", 12, true, Ink));
         status.AutoSize = true;
         status.Margin = new Padding(8, 3, 0, 0);
-        status.ForeColor = Violet;
+        status.ForeColor = Accent;
         status.Text = "Pronto";
         activityHeader.Controls.Add(status);
         details.Controls.Add(activityHeader);
@@ -641,6 +684,7 @@ internal sealed class PlayerWindow : Form
         try
         {
             preferences = AppPreferences.Load(AppPreferences.FilePath);
+            ApplyTheme(preferences.ThemeId, false);
             if (preferences.PlaybackMode.HasValue && preferences.PlaybackMode.Value >= 0 &&
                 preferences.PlaybackMode.Value < mode.Items.Count) mode.SelectedIndex = preferences.PlaybackMode.Value;
             if (!String.IsNullOrWhiteSpace(preferences.DownloadFolder) && Path.IsPathRooted(preferences.DownloadFolder))
@@ -652,6 +696,105 @@ internal sealed class PlayerWindow : Form
         catch (Exception error)
         {
             log.AppendText("Não foi possível recuperar as configurações: " + error.Message + Environment.NewLine);
+        }
+    }
+
+    private void BuildThemeMenu()
+    {
+        themeMenu.ShowImageMargin = false;
+        themeMenu.Items.Add(new ToolStripMenuItem("Escuros") { Enabled = false });
+        foreach (var palette in AppThemes.All.Where(item => item.Dark)) AddThemeMenuItem(palette);
+        themeMenu.Items.Add(new ToolStripSeparator());
+        themeMenu.Items.Add(new ToolStripMenuItem("Claros") { Enabled = false });
+        foreach (var palette in AppThemes.All.Where(item => !item.Dark)) AddThemeMenuItem(palette);
+        ApplyMenuTheme(themeMenu);
+        RefreshThemeMenu();
+    }
+
+    private void AddThemeMenuItem(AppTheme palette)
+    {
+        var item = new ToolStripMenuItem(palette.Name) { Tag = palette.Id, CheckOnClick = false };
+        item.Click += delegate { ApplyTheme(palette.Id, true); };
+        themeMenu.Items.Add(item);
+    }
+
+    private void ApplyTheme(string id, bool save)
+    {
+        var selected = AppThemes.Find(id);
+        var previous = activeTheme;
+        if (!String.Equals(previous.Id, selected.Id, StringComparison.Ordinal))
+            RecolorTree(this, previous, selected);
+
+        activeTheme = selected;
+        Canvas = selected.Canvas;
+        Surface = selected.Surface;
+        Field = selected.Field;
+        Edge = selected.Edge;
+        Ink = selected.Ink;
+        Muted = selected.Muted;
+        Accent = selected.Accent;
+
+        if (IsHandleCreated) ApplyWindowCorners(this);
+        themeButton.Text = "Tema · " + selected.Name + "  ▾";
+        ApplyMenuTheme(themeMenu);
+        ApplyMenuTheme(modeMenu);
+        ApplyMenuTheme(trayMenu);
+        RefreshThemeMenu();
+
+        if (save)
+        {
+            preferences.ThemeId = selected.Id;
+            SavePreferences();
+        }
+    }
+
+    private static void RecolorTree(Control control, AppTheme previous, AppTheme selected)
+    {
+        if (control.BackColor == previous.Canvas) control.BackColor = selected.Canvas;
+        else if (control.BackColor == previous.Surface) control.BackColor = selected.Surface;
+        else if (control.BackColor == previous.Field) control.BackColor = selected.Field;
+
+        if (control.ForeColor == previous.Ink) control.ForeColor = selected.Ink;
+        else if (control.ForeColor == previous.Muted) control.ForeColor = selected.Muted;
+        else if (control.ForeColor == previous.Accent) control.ForeColor = selected.Accent;
+
+        var button = control as Button;
+        if (button != null)
+        {
+            bool primary = String.Equals(button.Tag as string, "primary", StringComparison.Ordinal);
+            button.BackColor = primary ? selected.Accent : selected.Field;
+            button.ForeColor = primary ? selected.AccentInk : selected.Ink;
+            button.FlatAppearance.BorderColor = selected.Edge;
+            button.FlatAppearance.MouseOverBackColor = primary ? Lighten(selected.Accent, 0.16) : selected.Edge;
+        }
+
+        var card = control as Card;
+        if (card != null) card.Invalidate();
+        if (control is ScrollRail || control is TrackList) control.Invalidate();
+        foreach (Control child in control.Controls) RecolorTree(child, previous, selected);
+        control.Invalidate();
+    }
+
+    private static void ApplyMenuTheme(ToolStrip menu)
+    {
+        if (menu == null) return;
+        menu.BackColor = Surface;
+        menu.ForeColor = Ink;
+        foreach (ToolStripItem item in menu.Items)
+        {
+            item.BackColor = Surface;
+            item.ForeColor = item.Enabled ? Ink : Muted;
+        }
+    }
+
+    private void RefreshThemeMenu()
+    {
+        foreach (ToolStripItem entry in themeMenu.Items)
+        {
+            var item = entry as ToolStripMenuItem;
+            if (item == null) continue;
+            var id = item.Tag as string;
+            if (id != null) item.Checked = String.Equals(id, activeTheme.Id, StringComparison.Ordinal);
         }
     }
 
@@ -682,7 +825,8 @@ internal sealed class PlayerWindow : Form
 
     private void ConfigureTray()
     {
-        tray.Icon = SystemIcons.Application;
+        try { tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application; }
+        catch { tray.Icon = SystemIcons.Application; }
         tray.Text = "WACUP Baixar e Tocar";
         tray.ContextMenuStrip = trayMenu;
         trayMenu.Items.Add("Abrir auxiliar", null, delegate { RestoreWindow(); });

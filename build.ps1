@@ -37,8 +37,14 @@ if ($ModelDirectory) {
 $out = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $exe = Join-Path $out.FullName 'WACUPBaixarETocar.exe'
 $installer = Join-Path $out.FullName 'InstalarWACUPBaixarETocar.exe'
+$icon = Join-Path $PSScriptRoot 'assets\WACUPBaixarETocar.ico'
+$iconGenerator = Join-Path $out.FullName 'IconGenerator.exe'
+& "$framework\csc.exe" /nologo /target:exe /optimize+ /r:System.Drawing.dll "/out:$iconGenerator" (Join-Path $PSScriptRoot 'tools\IconGenerator.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar o gerador do ícone.' }
+& $iconGenerator $icon
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $icon)) { throw 'Falha ao gerar o ícone do aplicativo.' }
 $source = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | Select-Object -ExpandProperty FullName)
-& "$framework\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /nowarn:1701 @refs @resources "/out:$exe" @source
+& "$framework\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /nowarn:1701 "/win32icon:$icon" @refs @resources "/out:$exe" @source
 if ($LASTEXITCODE -ne 0) { throw 'Falha na compilação.' }
 $test = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
 if ($test.ExitCode -ne 0) { throw 'Falha no teste de inicialização.' }

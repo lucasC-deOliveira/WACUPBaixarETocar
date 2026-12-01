@@ -23,6 +23,8 @@ Abra **InstalarWACUPBaixarETocar.exe** ou execute o binário com o argumento **-
 4. Escolha o modo e, se quiser, altere a **Pasta de download**. A pasta padrão é `Músicas\WACUP Downloads`.
 5. Clique em **Baixar e tocar**. O auxiliar abre o WACUP se necessário. O painel **Atividade** mostra os downloads, as faixas reaproveitadas e os erros.
 
+Use **Tema** no canto superior direito para escolher entre 17 paletas escuras e claras. A aparência muda na hora e a escolha fica salva para a próxima abertura. Os nomes são próprios do aplicativo.
+
 | Modo | Comportamento |
 | --- | --- |
 | **Uma faixa** | Processa apenas a faixa do link e mantém o MP3. |
@@ -72,7 +74,7 @@ Para uma edição sem o modelo incluído, mantenha juntos **discogs-effnet-bsdyn
 
 ### Configurações salvas
 
-O auxiliar salva a pasta de download, o modo escolhido, a opção de EQ e os caminhos do modelo importado e do arquivo de cookies em **%LOCALAPPDATA%\WACUPBaixarETocar\Config.json**. O conteúdo dos cookies permanece no arquivo que você selecionou. Se ele for movido ou apagado, o auxiliar mostra que a sessão não foi encontrada. **Remover** esquece o caminho salvo. Edições com o modelo embutido usam a cópia da edição.
+O auxiliar salva a pasta de download, o modo escolhido, a opção de EQ, o tema selecionado e os caminhos do modelo importado e do arquivo de cookies em **%LOCALAPPDATA%\WACUPBaixarETocar\Config.json**. O conteúdo dos cookies permanece no arquivo que você selecionou. Se ele for movido ou apagado, o auxiliar mostra que a sessão não foi encontrada. **Remover** esquece o caminho salvo. Edições com o modelo embutido usam a cópia da edição.
 
 ## Retomada e solução de problemas
 
@@ -92,6 +94,8 @@ O catálogo de faixas e a posição das filas ficam em `%LOCALAPPDATA%\WACUPBaix
 - [src/WacupAuxiliar.cs](src/WacupAuxiliar.cs) contém a interface Windows Forms, a seleção de pasta e sessão e o painel da playlist.
 - [src/AutoEqualizer.cs](src/AutoEqualizer.cs) contém leitura de gênero, classificação ONNX e preparação do áudio.
 - [src/DownloadQueue.cs](src/DownloadQueue.cs) contém consulta ao `yt-dlp`, catálogo, playlists, retomada e comunicação com o player.
+- [src/AppThemes.cs](src/AppThemes.cs) contém as paletas selecionáveis da interface.
+- [assets/WACUPBaixarETocar.ico](assets/WACUPBaixarETocar.ico) é o ícone do executável, atalho e bandeja; [tools/IconGenerator.cs](tools/IconGenerator.cs) gera os tamanhos do arquivo ICO.
 
 ## Compilar
 

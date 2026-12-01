@@ -153,6 +153,7 @@ internal sealed class DownloadQueue
         {
             Directory.CreateDirectory(folder);
             var track = Download(downloader, url.AbsoluteUri, folder, false);
+            if (equalizer != null) equalizer.Classify(track.Path);
             if (equalizer == null) SendTrack(track.Path, "/ENQPLAY");
             else
             {
@@ -292,6 +293,7 @@ internal sealed class DownloadQueue
                         played[i] = new Track(playlistItems[i], false);
                 bool followPlayer = false;
                 var track = DownloadAt(downloader, sources, index, folder, mode == 3);
+                if (equalizer != null) equalizer.Classify(track.Path);
                 ClearPlayerPlaylist(window);
                 while (index < sources.Count)
                 {
@@ -341,9 +343,7 @@ internal sealed class DownloadQueue
                     if (outcome != 0 && !followPlayer)
                     {
                         log(outcome == 3 ? "Indo para a faixa " + (target + 1) + "." : outcome < 0 ? "Voltando à faixa anterior." : "Pulando para a próxima faixa.");
-                        if (ReadPlayer(window, 125, 0) == slot && ReadPlayer(window, 104, 0) != 0 &&
-                            String.Equals(ReadPlaylistPath(window, slot), track.Path, StringComparison.OrdinalIgnoreCase))
-                            SendWindow(window, 0x111, 40047, 0);
+                        StopPlaybackAndWait(window);
                     }
                     try
                     {
@@ -369,6 +369,7 @@ internal sealed class DownloadQueue
                     if (followPlayer) track = played[index];
                     else if (prepared.TryGetValue(index, out track)) prepared.Remove(index);
                     else track = DownloadAt(downloader, sources, index, folder, mode == 3);
+                    if (equalizer != null) equalizer.Classify(track.Path);
                 }
             }
             if (mode == 3 && Directory.GetFileSystemEntries(folder).Length == 0) Directory.Delete(folder);
@@ -390,15 +391,30 @@ internal sealed class DownloadQueue
             throw new InvalidOperationException("O WACUP não confirmou a limpeza da lista de reprodução.");
     }
 
+    private void StopPlaybackAndWait(IntPtr window)
+    {
+        if (ReadPlayer(window, 104, 0) != 0)
+            SendWindow(window, 0x111, 40047, 0); // WINAMP_BUTTON4.
+
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (DateTime.UtcNow < deadline)
+        {
+            CheckCancellation();
+            if (ReadPlayerStatus(window, 104, 0) == 0) return;
+            Thread.Sleep(150);
+        }
+        throw new InvalidOperationException("O WACUP não confirmou a parada da faixa atual; a próxima faixa não foi iniciada.");
+    }
+
     private void WaitForQueuedTracks(IntPtr window, List<string> tracks)
     {
         int count = tracks.Count;
         var deadline = DateTime.UtcNow.AddSeconds(15);
-        while (ReadPlayer(window, 124, 0) != count)
+        while (ReadPlayerStatus(window, 124, 0) != count)
         {
             CheckCancellation();
             if (DateTime.UtcNow >= deadline) throw new InvalidOperationException("O WACUP não confirmou a fila carregada.");
-            Thread.Sleep(150);
+            Thread.Sleep(400);
         }
         ReadPlayer(window, 121, 0); // IPC_SETPLAYLISTPOS.
         ReadPlayer(window, 102, 0); // IPC_STARTPLAY.
@@ -408,10 +424,10 @@ internal sealed class DownloadQueue
         while (true)
         {
             CheckCancellation();
-            if (ReadPlayer(window, 124, 0) != count)
+            if (ReadPlayerStatus(window, 124, 0) != count)
                 throw new InvalidOperationException("A lista do WACUP mudou durante a reprodução.");
-            int state = ReadPlayer(window, 104, 0);
-            int position = ReadPlayer(window, 125, 0);
+            int state = ReadPlayerStatus(window, 104, 0);
+            int position = ReadPlayerStatus(window, 125, 0);
             if (state == 1 || state == 3)
             {
                 seen = true;
@@ -422,8 +438,8 @@ internal sealed class DownloadQueue
                     if (current >= 0 && current < count) ApplyEqualizer(tracks[current]);
                     if (TrackPlaying != null) TrackPlaying(current);
                 }
-                int duration = ReadPlayer(window, 105, 2);
-                int elapsed = ReadPlayer(window, 105, 0);
+                int duration = ReadPlayerStatus(window, 105, 2);
+                int elapsed = ReadPlayerStatus(window, 105, 0);
                 nearEnd = position == count - 1 && duration > 0 && elapsed >= 0 && duration - elapsed <= 1200;
             }
             else if (seen)
@@ -433,7 +449,7 @@ internal sealed class DownloadQueue
             }
             else if (DateTime.UtcNow >= deadline)
                 throw new InvalidOperationException("O WACUP não iniciou a reprodução da playlist.");
-            Thread.Sleep(150);
+            Thread.Sleep(400);
         }
     }
 
@@ -641,7 +657,6 @@ internal sealed class DownloadQueue
     {
         log(String.Format("Faixa {0}/{1}", index + 1, sources.Count));
         var track = Download(downloader, sources[index], folder, temporary);
-        if (equalizer != null) equalizer.Classify(track.Path);
         return track;
     }
 
@@ -1021,9 +1036,9 @@ internal sealed class DownloadQueue
         while (true)
         {
             CheckCancellation();
-            var state = ReadPlayer(window, 104, 0);
-            var position = ReadPlayer(window, 125, 0);
-            var length = ReadPlayer(window, 124, 0);
+            var state = ReadPlayerStatus(window, 104, 0);
+            var position = ReadPlayerStatus(window, 125, 0);
+            var length = ReadPlayerStatus(window, 124, 0);
             if (seen && position != slot && !nearEnd && (state == 1 || state == 3) && position >= 0 && position < length)
             {
                 jumpTo = FindPlayedIndex(played, ReadPlaylistPath(window, position), index, position < slot);
@@ -1036,8 +1051,8 @@ internal sealed class DownloadQueue
                 seen = true;
                 MarkHistoryPlayed();
                 if (!eqApplied) { ApplyEqualizer(path); eqApplied = true; }
-                var duration = ReadPlayer(window, 105, 2);
-                var elapsed = ReadPlayer(window, 105, 0);
+                var duration = ReadPlayerStatus(window, 105, 2);
+                var elapsed = ReadPlayerStatus(window, 105, 0);
                 if (PlaybackWrapped(nearEnd, previousElapsed, elapsed))
                 {
                     if (!String.Equals(ReadPlaylistPath(window, slot), path, StringComparison.OrdinalIgnoreCase))
@@ -1056,7 +1071,7 @@ internal sealed class DownloadQueue
                 if ((command < 0 && index > 0) || (command > 0 && index + 1 < count)) return command;
             }
             if (!seen && DateTime.UtcNow >= deadline) return 2;
-            Thread.Sleep(200);
+            Thread.Sleep(400);
         }
     }
 
@@ -1153,6 +1168,19 @@ internal sealed class DownloadQueue
     private static int ReadPlayer(IntPtr window, int command, int argument)
     {
         return unchecked((int)SendWindow(window, 0x400, argument, command).ToInt64());
+    }
+
+    private static int ReadPlayerStatus(IntPtr window, int command, int argument)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return ReadPlayer(window, command, argument); }
+            catch (InvalidOperationException)
+            {
+                if (attempt >= 2) throw;
+                Thread.Sleep(100);
+            }
+        }
     }
 
     private static IntPtr SendWindow(IntPtr window, uint message, int argument, int command)
