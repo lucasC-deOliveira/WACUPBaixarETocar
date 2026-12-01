@@ -23,12 +23,14 @@ internal sealed class PlayerWindow : Form
     private DownloadQueue activeQueue;
     private readonly Button previous = new InkButton();
     private readonly Button next = new InkButton();
+    private readonly Button pause = new InkButton();
     private readonly Button previewPlaylist = new InkButton();
     private readonly ListView playlist = new ListView();
     private readonly Label playlistCount = new Label();
     private Uri listedUrl;
     private string listedSession;
     private DownloadQueue listedQueue;
+    private int currentTrack = -1;
 
 
     [STAThread]
@@ -149,7 +151,7 @@ internal sealed class PlayerWindow : Form
         ForeColor = Ink;
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(1030, 680);
-        MinimumSize = new Size(870, 680);
+        MinimumSize = new Size(1015, 680);
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(26, 22, 26, 22), ColumnCount = 2, RowCount = 3 };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
@@ -271,14 +273,18 @@ internal sealed class PlayerWindow : Form
         cancel.Click += delegate { RequestStop(); };
         StyleButton(previous, "Anterior", false);
         StyleButton(next, "Próxima", false);
-        previous.Size = new Size(84, 35);
-        next.Size = new Size(84, 35);
+        previous.Size = new Size(78, 35);
+        next.Size = new Size(78, 35);
         previous.Margin = new Padding(12, 0, 8, 0);
         next.Margin = Padding.Empty;
         previous.Enabled = next.Enabled = false;
         previous.Click += delegate { if (activeQueue != null) activeQueue.Navigate(-1); };
         next.Click += delegate { if (activeQueue != null) activeQueue.Navigate(1); };
-        actions.Controls.AddRange(new Control[] { start, cancel, previous, next });
+        StyleButton(pause, "Pausar", false);
+        pause.Size = new Size(80, 35);
+        pause.Margin = new Padding(8, 0, 0, 0);
+        pause.Click += delegate { TogglePause(); };
+        actions.Controls.AddRange(new Control[] { start, cancel, previous, next, pause });
         form.Controls.Add(actions);
 
         var activity = new Card { Dock = DockStyle.Fill, BackColor = Canvas, Padding = new Padding(20, 15, 20, 15), Margin = Padding.Empty };
@@ -346,7 +352,17 @@ internal sealed class PlayerWindow : Form
         playlist.FullRowSelect = true;
         playlist.MultiSelect = false;
         playlist.HideSelection = false;
-        playlist.AccessibleName = "Faixas da playlist";
+        playlist.AccessibleName = "Faixas da playlist. Clique para tocar.";
+        playlist.MouseClick += delegate(object sender, MouseEventArgs e) {
+            if (e.Button != MouseButtons.Left) return;
+            var item = playlist.GetItemAt(e.X, e.Y);
+            if (item != null) PlayPlaylistItem(item.Index);
+        };
+        playlist.KeyDown += delegate(object sender, KeyEventArgs e) {
+            if (e.KeyCode != Keys.Enter || playlist.SelectedIndices.Count == 0) return;
+            e.Handled = e.SuppressKeyPress = true;
+            PlayPlaylistItem(playlist.SelectedIndices[0]);
+        };
         playlist.Columns.Add("Número", 40);
         playlist.Columns.Add("Faixa", 260);
         playlist.Resize += delegate { playlist.Columns[1].Width = Math.Max(60, playlist.ClientSize.Width - 43); };
@@ -365,19 +381,57 @@ internal sealed class PlayerWindow : Form
         playlist.ShowItemToolTips = true;
         playlist.EndUpdate();
         playlistCount.Text = titles.Length == 1 ? "1 faixa" : titles.Length + " faixas";
+        if (currentTrack >= 0 && currentTrack < titles.Length) HighlightTrack(currentTrack);
+    }
+
+    private void PlayPlaylistItem(int index)
+    {
+        if (activeQueue != null)
+        {
+            if (previous.Enabled || next.Enabled) activeQueue.JumpTo(index);
+            return;
+        }
+        Uri url;
+        if (listedQueue == null || !TryLink(link.Text, out url) || !url.Equals(listedUrl) || sessionPath != listedSession) return;
+        if (mode.SelectedIndex < 2) mode.SelectedIndex = 2;
+        StartWork(false, index);
+    }
+
+    private async void TogglePause()
+    {
+        pause.Enabled = false;
+        try
+        {
+            var queue = activeQueue ?? new DownloadQueue(() => false, _ => {});
+            int state = await Task.Run(() => queue.TogglePlaybackPause());
+            pause.Text = state == 3 ? "Retomar" : "Pausar";
+            if (state == 0) log.AppendText("O WACUP não está tocando nenhuma faixa." + Environment.NewLine);
+        }
+        catch (Exception error)
+        {
+            log.AppendText(error.Message + Environment.NewLine);
+        }
+        finally { pause.Enabled = true; }
     }
 
     private void HighlightTrack(int index)
     {
+        currentTrack = index;
         foreach (ListViewItem item in playlist.Items)
         {
             item.ForeColor = item.Index == index ? Violet : Ink;
             item.Text = item.Index == index ? "▶" : (item.Index + 1).ToString("00");
         }
-        if (index >= 0 && index < playlist.Items.Count) playlist.EnsureVisible(index);
+        if (index >= 0 && index < playlist.Items.Count)
+        {
+            playlist.EnsureVisible(index);
+            playlist.TopItem = playlist.Items[index];
+            var ahead = playlist.Items.Count - index - 1;
+            playlistCount.Text = ahead == 1 ? "1 próxima faixa" : ahead + " próximas faixas";
+        }
     }
 
-    private async void StartWork(bool listOnly = false)
+    private async void StartWork(bool listOnly = false, int index = -1)
     {
         Uri url;
         if (!TryLink(link.Text, out url))
@@ -392,6 +446,7 @@ internal sealed class PlayerWindow : Form
         string cookies = sessionPath;
         worker = new CancellationTokenSource();
         var token = worker.Token;
+        currentTrack = -1;
         log.Clear();
         playlist.Items.Clear();
         playlistCount.Text = "Até 10 faixas";
@@ -404,12 +459,17 @@ internal sealed class PlayerWindow : Form
         });
         var queue = new DownloadQueue(() => token.IsCancellationRequested, ((IProgress<string>)progress).Report);
         var listed = new Progress<string[]>(ShowPlaylist);
-        var playing = new Progress<int>(HighlightTrack);
+        var playing = new Progress<int>(indexPlaying => {
+            pause.Text = "Pausar";
+            HighlightTrack(indexPlaying);
+        });
         queue.PlaylistLoaded = ((IProgress<string[]>)listed).Report;
+        queue.StartIndex = index;
         queue.TrackPlaying = ((IProgress<int>)playing).Report;
         if (!listOnly && listedQueue != null && url.Equals(listedUrl) && cookies == listedSession)
         {
             queue.PreviewSources = listedQueue.PreviewSources;
+            queue.PreviewNextPosition = listedQueue.PreviewNextPosition;
             foreach (var pair in listedQueue.Titles) queue.Titles[pair.Key] = pair.Value;
         }
         activeQueue = queue;

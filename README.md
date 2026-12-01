@@ -26,11 +26,11 @@ A interface e a lógica são escritas em C#. O aplicativo chama as ferramentas d
 | **Playlist · sob demanda** | Toca uma faixa por vez, prepara a próxima em paralelo com a reprodução e mantém os MP3. |
 | **Sob demanda · apagar depois de tocar** | Modo padrão. Prepara a próxima faixa enquanto a atual toca. Remove a entrada temporária do WACUP antes de apagar o arquivo. |
 
-Nos modos sob demanda, use **Anterior** e **Próxima** no auxiliar para mudar a faixa da fila. Voltar para uma faixa temporária que já foi apagada pode exigir novo download. **Parar fila** interrompe o processamento depois da operação de download em andamento. Durante a fila sob demanda o auxiliar desativa a repetição e o modo aleatório do player e tenta restaurar os valores anteriores ao sair.
+Nos modos sob demanda, use **Anterior** e **Próxima** no auxiliar para mudar a faixa da fila. Voltar para uma faixa temporária que já foi apagada pode exigir novo download. **Pausar / Retomar** controla a faixa atual no WACUP. **Parar fila** interrompe o processamento depois da operação de download em andamento. Durante a fila sob demanda o auxiliar desativa a repetição e o modo aleatório do player e tenta restaurar os valores anteriores ao sair.
 
-### Limite de 10 faixas
+### Fila com até 10 próximas faixas
 
-O auxiliar solicita as primeiras 10 posições da playlist ao `yt-dlp`. O painel e a fila de reprodução usam esse mesmo recorte. Itens indisponíveis ou duplicatas consecutivas podem deixar a lista com menos de 10 faixas.
+A prévia e o modo Baixar tudo usam as primeiras 10 posições. Nos modos sob demanda, o auxiliar consulta novos blocos conforme a reprodução avança. O painel apresenta a faixa atual e até 10 próximas. Role para cima para voltar às faixas anteriores que já foram listadas. Clique em um título para tocar aquela faixa e mudar a posição da fila. Também é possível selecionar uma faixa com o teclado e pressionar Enter.
 
 ### Biblioteca e arquivos compartilhados
 

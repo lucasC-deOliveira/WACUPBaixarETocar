@@ -21,6 +21,14 @@ internal sealed class DownloadQueue
     internal Action<string[]> PlaylistLoaded;
     internal Action<int> TrackPlaying;
     internal List<string> PreviewSources;
+    internal int PreviewNextPosition;
+    internal int StartIndex = -1;
+    private int requestedIndex = -1;
+
+    internal void JumpTo(int index)
+    {
+        Interlocked.Exchange(ref requestedIndex, index);
+    }
     internal readonly Dictionary<string, string> Titles = new Dictionary<string, string>(StringComparer.Ordinal);
     private int navigation;
 
@@ -63,7 +71,8 @@ internal sealed class DownloadQueue
             {
                 var downloader = Path.Combine(tools, "yt-dlp_x86.exe");
                 if (!File.Exists(downloader)) throw new FileNotFoundException("yt-dlp não encontrado na instalação do WACUP.");
-                PreviewSources = RemoveAdjacentDuplicates(ReadPlaylist(downloader, url));
+                PreviewSources = RemoveAdjacentDuplicates(ReadPlaylist(downloader, url, 1, out PreviewNextPosition));
+                if (PreviewSources.Count == 0) throw new InvalidOperationException("A playlist não contém faixas disponíveis.");
                 PublishPlaylist(PreviewSources);
                 return;
             }
@@ -132,7 +141,7 @@ internal sealed class DownloadQueue
         Directory.CreateDirectory(stateFolder);
         string key;
         using (var sha = SHA256.Create())
-            key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(url.AbsoluteUri + "\n" + Path.GetFullPath(folder) + "\n" + mode + "\n" + PlaylistLimit))).Replace("-", "");
+            key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(url.AbsoluteUri + "\n" + Path.GetFullPath(folder) + "\n" + mode + "\n" + PlaylistLimit + "\npaged"))).Replace("-", "");
         var stateFile = Path.Combine(stateFolder, key + ".txt");
         using (new FileStream(stateFile + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
@@ -165,6 +174,7 @@ internal sealed class DownloadQueue
     {
         var sources = new List<string>();
         int index = 0;
+        int nextPosition = 0;
         if (File.Exists(stateFile))
         {
             var lines = File.ReadAllLines(stateFile);
@@ -175,6 +185,8 @@ internal sealed class DownloadQueue
                     int checkpoint;
                     if (lines[i].StartsWith("#") && Int32.TryParse(lines[i].Substring(1), out checkpoint))
                         index = checkpoint;
+                    else if (lines[i].StartsWith("+") && Int32.TryParse(lines[i].Substring(1), out checkpoint))
+                        nextPosition = checkpoint;
                     else if (lines[i].StartsWith("@"))
                     {
                         int separator = lines[i].IndexOf('\t');
@@ -190,12 +202,24 @@ internal sealed class DownloadQueue
         if (sources.Count == 0)
         {
             index = 0;
-            sources = PreviewSources ?? RemoveAdjacentDuplicates(ReadPlaylist(downloader, url));
+            if (PreviewSources != null)
+            {
+                sources = new List<string>(PreviewSources);
+                nextPosition = PreviewNextPosition;
+            }
+            else sources = RemoveAdjacentDuplicates(ReadPlaylist(downloader, url, 1, out nextPosition));
+            if (sources.Count == 0) throw new InvalidOperationException("A playlist não contém faixas disponíveis.");
             SaveQueue(stateFile, sources, index);
+            SavePage(stateFile, new List<string>(), nextPosition);
         }
 
         Directory.CreateDirectory(folder);
-        PublishPlaylist(sources);
+        if (StartIndex >= 0 && StartIndex < sources.Count && mode >= 2)
+        {
+            index = StartIndex;
+            SaveQueue(stateFile, sources, index);
+        }
+        PublishPlaylist(sources, mode >= 2 ? index : -1);
         var playlistId = System.Web.HttpUtility.ParseQueryString(url.Query)["list"];
         if (String.IsNullOrEmpty(playlistId) || !Regex.IsMatch(playlistId, @"^[A-Za-z0-9_-]{1,80}$")) playlistId = "WACUP";
         var playlistPath = Path.Combine(folder, "Playlist-" + playlistId + "-" + Path.GetFileNameWithoutExtension(stateFile).Substring(0, 8) + ".m3u8");
@@ -203,8 +227,8 @@ internal sealed class DownloadQueue
         if (index > 0 && File.Exists(playlistPath))
         {
             var savedItems = File.ReadAllLines(playlistPath);
-            if (savedItems.Length == sources.Count + 1 && savedItems[0] == "#EXTM3U")
-                for (int i = 0; i < index; i++) playlistItems[i] = savedItems[i + 1];
+            if (savedItems.Length > 0 && savedItems[0] == "#EXTM3U")
+                for (int i = 0; i < Math.Min(playlistItems.Count, savedItems.Length - 1); i++) playlistItems[i] = savedItems[i + 1];
         }
         if (mode == 1)
         {
@@ -227,6 +251,8 @@ internal sealed class DownloadQueue
         {
             if (mode == 3) folder = Path.Combine(folder, "WACUP-Faixas-" + Path.GetFileNameWithoutExtension(stateFile).Substring(0, 16));
             Directory.CreateDirectory(folder);
+            if (index == sources.Count && nextPosition > 0)
+                ExtendPlaylist(downloader, url, sources, playlistItems, stateFile, index, ref nextPosition);
             if (index < sources.Count)
             {
                 var prepared = new Dictionary<int, Track>();
@@ -236,13 +262,18 @@ internal sealed class DownloadQueue
                     CheckCancellation();
                     var slot = ReadPlayer(window, 124, 0);
                     SendTrack(track.Path, "/ENQPLAY");
+                    Exception pageError = null;
+                    try { ExtendPlaylist(downloader, url, sources, playlistItems, stateFile, index, ref nextPosition); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception error) { pageError = error; }
+                    PublishPlaylist(sources, index);
                     if (TrackPlaying != null) TrackPlaying(index);
                     int nextIndex = index + 1;
-                    var next = nextIndex < sources.Count && !prepared.ContainsKey(nextIndex)
+                    var next = pageError == null && nextIndex < sources.Count && !prepared.ContainsKey(nextIndex)
                         ? Task.Run(() => DownloadAt(downloader, sources, nextIndex, folder, mode == 3))
                         : null;
-                    int outcome;
-                    try { outcome = WaitTrack(window, slot, track.Path, index > 0, nextIndex < sources.Count); }
+                    int outcome, jumpTo;
+                    try { outcome = WaitTrack(window, slot, track.Path, index, sources.Count, out jumpTo); }
                     catch
                     {
                         if (next != null) try { next.GetAwaiter().GetResult(); } catch (Exception error) { log(error.Message); }
@@ -255,10 +286,10 @@ internal sealed class DownloadQueue
                     }
                     playlistItems[index] = track.Temporary ? sources[index] : track.Path;
                     SavePlaylist(playlistPath, playlistItems);
-                    int target = outcome < 0 ? index - 1 : nextIndex;
+                    int target = outcome == 3 ? jumpTo : outcome < 0 ? index - 1 : nextIndex;
                     if (outcome != 0)
                     {
-                        log(outcome < 0 ? "Voltando à faixa anterior." : "Pulando para a próxima faixa.");
+                        log(outcome == 3 ? "Indo para a faixa " + (target + 1) + "." : outcome < 0 ? "Voltando à faixa anterior." : "Pulando para a próxima faixa.");
                         if (ReadPlayer(window, 125, 0) == slot && ReadPlayer(window, 104, 0) != 0 &&
                             String.Equals(ReadPlaylistPath(window, slot), track.Path, StringComparison.OrdinalIgnoreCase))
                             SendWindow(window, 0x111, 40047, 0);
@@ -281,6 +312,7 @@ internal sealed class DownloadQueue
                         }
                     }
                     SaveQueue(stateFile, sources, target);
+                    if (pageError != null) throw pageError;
                     index = target;
                     if (index >= sources.Count) break;
                     if (prepared.TryGetValue(index, out track)) prepared.Remove(index);
@@ -289,6 +321,7 @@ internal sealed class DownloadQueue
             }
             if (mode == 3 && Directory.GetFileSystemEntries(folder).Length == 0) Directory.Delete(folder);
         }
+        SavePlaylist(playlistPath, playlistItems);
         log("Playlist salva: " + playlistPath);
         File.Delete(stateFile);
 
@@ -319,28 +352,31 @@ internal sealed class DownloadQueue
         File.WriteAllLines(stateFile, lines);
     }
 
-    private List<string> ReadPlaylist(string downloader, Uri url)
+    private List<string> ReadPlaylist(string downloader, Uri url, int first, out int nextPosition)
     {
         var sources = new List<string>();
+        nextPosition = 0;
         {
-            var json = RunTool(downloader, new[] { "--ignore-config", "--yes-playlist", "--flat-playlist", "--playlist-items", "1:" + PlaylistLimit, "--dump-single-json", "--encoding", "utf-8", "--", url.AbsoluteUri }, true);
+            var json = RunTool(downloader, new[] { "--ignore-config", "--yes-playlist", "--flat-playlist", "--playlist-items", first + ":" + (first + PlaylistLimit - 1), "--dump-single-json", "--encoding", "utf-8", "--", url.AbsoluteUri }, true);
             var serializer = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
             var root = serializer.Deserialize<Dictionary<string, object>>(json.TrimStart('\uFEFF'));
             object entries;
             if (!root.TryGetValue("entries", out entries))
             {
-                sources.Add(url.AbsoluteUri);
+                if (first == 1) sources.Add(url.AbsoluteUri);
                 object title;
                 if (root.TryGetValue("title", out title) && title is string) Titles[url.AbsoluteUri] = (string)title;
             }
             else
             {
+                int examined = 0;
                 foreach (var row in (IEnumerable)entries)
                 {
                     var entry = row as Dictionary<string, object>;
                     object value;
                     Uri source;
-                    if (sources.Count >= PlaylistLimit) break;
+                    if (examined == PlaylistLimit) break;
+                    examined++;
                     if (entry == null) continue;
                     int before = sources.Count;
                     if (entry.TryGetValue("url", out value) && Uri.TryCreate(value as string, UriKind.Absolute, out source) &&
@@ -357,17 +393,50 @@ internal sealed class DownloadQueue
                     if (sources.Count > before && entry.TryGetValue("title", out title) && title is string)
                         Titles[sources[sources.Count - 1]] = (string)title;
                 }
+                nextPosition = examined == PlaylistLimit ? first + examined : 0;
             }
         }
-        if (sources.Count == 0) throw new InvalidOperationException("A playlist não contém faixas disponíveis.");
         return sources;
     }
 
-    private void PublishPlaylist(List<string> sources)
+    private void ExtendPlaylist(string downloader, Uri url, List<string> sources, List<string> playlistItems,
+                                string stateFile, int index, ref int nextPosition)
+    {
+        while (nextPosition > 0 && sources.Count - index - 1 < PlaylistLimit)
+        {
+            int followingPosition;
+            var page = ReadPlaylist(downloader, url, nextPosition, out followingPosition);
+            var joined = new List<string>();
+            if (sources.Count > 0) joined.Add(sources[sources.Count - 1]);
+            joined.AddRange(page);
+            var additions = RemoveAdjacentDuplicates(joined);
+            if (sources.Count > 0) additions.RemoveAt(0);
+            SavePage(stateFile, additions, followingPosition);
+            sources.AddRange(additions);
+            playlistItems.AddRange(additions);
+            nextPosition = followingPosition;
+        }
+    }
+
+    private void SavePage(string stateFile, List<string> sources, int nextPosition)
+    {
+        var lines = new List<string>();
+        foreach (string source in sources)
+        {
+            lines.Add(source);
+            string title;
+            if (Titles.TryGetValue(source, out title))
+                lines.Add("@" + source + "\t" + title.Replace('\r', ' ').Replace('\n', ' '));
+        }
+        lines.Add("+" + nextPosition);
+        File.AppendAllLines(stateFile, lines);
+    }
+
+    private void PublishPlaylist(List<string> sources, int index = -1)
     {
         if (PlaylistLoaded == null) return;
-        var titles = new string[sources.Count];
-        for (int i = 0; i < sources.Count; i++)
+        var titles = new string[Math.Min(sources.Count, index + 1 + PlaylistLimit)];
+        for (int i = 0; i < titles.Length; i++)
         {
             string title;
             titles[i] = Titles.TryGetValue(sources[i], out title) && !String.IsNullOrWhiteSpace(title)
@@ -623,6 +692,26 @@ internal sealed class DownloadQueue
         log("Enviado ao WACUP: " + track);
     }
 
+    internal int TogglePlaybackPause()
+    {
+        bool running;
+        var window = FindPlayerWindow(out running);
+        if (window == IntPtr.Zero) return 0;
+
+        const int Playing = 1, Paused = 3;
+        int state = ReadPlayer(window, 104, 0);
+        if (state != Playing && state != Paused) return 0;
+
+        SendWindow(window, 0x111, 40046, 0); // WINAMP_BUTTON3.
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            int updated = ReadPlayer(window, 104, 0);
+            if (updated != state) return updated;
+            Thread.Sleep(50);
+        }
+        return state;
+    }
+
     private IntPtr OpenPlayer()
     {
         bool running;
@@ -711,11 +800,12 @@ internal sealed class DownloadQueue
         return result;
     }
 
-    private int WaitTrack(IntPtr window, int slot, string path, bool canGoBack, bool canGoNext)
+    private int WaitTrack(IntPtr window, int slot, string path, int index, int count, out int jumpTo)
     {
         var deadline = DateTime.UtcNow.AddSeconds(15);
         bool seen = false, nearEnd = false;
         int previousElapsed = -1;
+        jumpTo = -1;
         while (true)
         {
             CheckCancellation();
@@ -739,8 +829,13 @@ internal sealed class DownloadQueue
                 previousElapsed = elapsed;
                 nearEnd = duration > 0 && elapsed > 0 && duration - elapsed <= 1200;
             }
-            int command = Interlocked.Exchange(ref navigation, 0);
-            if (seen && ((command < 0 && canGoBack) || (command > 0 && canGoNext))) return command;
+            if (seen)
+            {
+                jumpTo = Interlocked.Exchange(ref requestedIndex, -1);
+                int command = Interlocked.Exchange(ref navigation, 0);
+                if (jumpTo >= 0 && jumpTo < count) return 3;
+                if ((command < 0 && index > 0) || (command > 0 && index + 1 < count)) return command;
+            }
             if (!seen && DateTime.UtcNow >= deadline) return 2;
             Thread.Sleep(200);
         }
