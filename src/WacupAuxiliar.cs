@@ -312,7 +312,7 @@ internal sealed class PlayerWindow : Form
         private readonly PlayerWindow owner;
         private readonly Label trackTitle = new Label();
         private readonly Button playPause = new InkButton();
-        private readonly System.Windows.Forms.Timer stateTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+        private readonly System.Windows.Forms.Timer stateTimer = new System.Windows.Forms.Timer { Interval = 2000 };
         private readonly ToolTip tips = new ToolTip();
         private Point dragStart;
         private Point windowStart;

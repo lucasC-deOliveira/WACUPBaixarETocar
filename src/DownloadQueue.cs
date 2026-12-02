@@ -15,6 +15,7 @@ using System.Web.Script.Serialization;
 
 internal sealed class DownloadQueue
 {
+    private static readonly object ipcGate = new object();
     private readonly string tools = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"WACUP\WACUP_Tools");
     private readonly string player = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"WACUP\wacup.exe");
     private static readonly object downloaderLock = new object();
@@ -266,18 +267,20 @@ internal sealed class DownloadQueue
         var window = OpenPlayer();
         mainWindow = window;
         equalizerWindow = window;
+        // WACUP may restore its previous playlist and autoplay it at startup.
+        // Stop and clear that restored playback before any network or library work.
+        ClearPlayerPlaylist(window);
         IndexLibrary(folder);
         if (mode == 0)
         {
             Directory.CreateDirectory(folder);
             var track = Download(downloader, url.AbsoluteUri, folder, false);
             if (equalizer != null) equalizer.Classify(track.Path);
-            if (equalizer == null) SendTrack(track.Path, "/ENQPLAY");
-            else
+            int slot = ReadPlayer(window, 124, 0);
+            SendTrack(track.Path, "/ENQUEUE");
+            StartQueuedTrack(window, slot, slot + 1, track.Path);
+            if (equalizer != null)
             {
-                equalizer.Classify(track.Path);
-                int slot = ReadPlayer(window, 124, 0);
-                SendTrack(track.Path, "/ENQPLAY");
                 int unused;
                 WaitTrack(window, slot, slot + 1, track.Path, 0, 1, false, new Dictionary<int, Track>(), out unused);
             }
@@ -427,8 +430,9 @@ internal sealed class DownloadQueue
                     }
                     else
                     {
-                        SendTrack(track.Path, "/ENQPLAY");
+                        SendTrack(track.Path, "/ENQUEUE");
                         expectedCount++;
+                        StartQueuedTrack(window, slot, expectedCount, track.Path);
                     }
                     played[index] = track;
                     Exception pageError = null;
@@ -504,7 +508,9 @@ internal sealed class DownloadQueue
     private void ClearPlayerPlaylist(IntPtr window)
     {
         CheckCancellation();
-        if (ReadPlayer(window, 104, 0) != 0) SendPlayerMessage(window, 0x111, 40047, 0); // Stop.
+        // A new queue (or a resumed queue after an IPC timeout) must not enqueue
+        // another decoder while the previous track is still stopping.
+        if (ReadPlayer(window, 104, 0) != 0) StopPlaybackAndWait(window);
         ReadPlayer(window, 101, 0); // IPC_DELETE, current playlist only.
         if (ReadPlayer(window, 124, 0) != 0)
             throw new InvalidOperationException("O WACUP não confirmou a limpeza da lista de reprodução.");
@@ -531,6 +537,23 @@ internal sealed class DownloadQueue
         throw new InvalidOperationException("O WACUP não confirmou a parada da faixa atual; a próxima faixa não foi iniciada.");
     }
 
+    private void StartQueuedTrack(IntPtr window, int slot, int expectedCount, string path)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (ReadPlayerStatus(window, 124, 0) != expectedCount)
+        {
+            CheckCancellation();
+            if (DateTime.UtcNow >= deadline)
+                throw new InvalidOperationException("O WACUP não confirmou a faixa na playlist; ela não foi iniciada.");
+            Thread.Sleep(200);
+        }
+        if (!String.Equals(ReadPlaylistPath(window, slot), path, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("A faixa enviada não apareceu na posição esperada; a reprodução foi interrompida.");
+
+        ReadPlayer(window, 121, slot); // IPC_SETPLAYLISTPOS.
+        ReadPlayer(window, 102, 0); // IPC_STARTPLAY.
+    }
+
     private void WaitForQueuedTracks(IntPtr window, List<string> tracks)
     {
         int count = tracks.Count;
@@ -539,7 +562,7 @@ internal sealed class DownloadQueue
         {
             CheckCancellation();
             if (DateTime.UtcNow >= deadline) throw new InvalidOperationException("O WACUP não confirmou a fila carregada.");
-            Thread.Sleep(400);
+            Thread.Sleep(800);
         }
         ReadPlayer(window, 121, 0); // IPC_SETPLAYLISTPOS.
         ReadPlayer(window, 102, 0); // IPC_STARTPLAY.
@@ -574,7 +597,7 @@ internal sealed class DownloadQueue
             }
             else if (DateTime.UtcNow >= deadline)
                 throw new InvalidOperationException("O WACUP não iniciou a reprodução da playlist.");
-            Thread.Sleep(400);
+            Thread.Sleep(800);
         }
     }
 
@@ -1240,7 +1263,7 @@ internal sealed class DownloadQueue
                 if ((command < 0 && index > 0) || (command > 0 && index + 1 < count)) return command;
             }
             if (!seen && DateTime.UtcNow >= deadline) return 2;
-            Thread.Sleep(400);
+            Thread.Sleep(800);
         }
     }
 
@@ -1374,16 +1397,19 @@ internal sealed class DownloadQueue
 
     private static IntPtr SendWindow(IntPtr window, uint message, int argument, int command)
     {
-        IntPtr result;
-        if (SendMessageTimeout(window, message, (IntPtr)argument, (IntPtr)command, 2, 700, out result) == IntPtr.Zero)
+        lock (ipcGate)
         {
-            int error = Marshal.GetLastWin32Error();
-            string operation = message == 0x400 ? DescribeIpc(command) : message == 0x111 ? "WM_COMMAND " + argument : "mensagem " + message;
-            string reason = error == 0 ? "timeout ou janela do player substituída" :
-                "erro Win32 " + error + ": " + new System.ComponentModel.Win32Exception(error).Message;
-            throw new InvalidOperationException("O WACUP não respondeu a " + operation + " (" + reason + ").");
+            IntPtr result;
+            if (SendMessageTimeout(window, message, (IntPtr)argument, (IntPtr)command, 2, 700, out result) == IntPtr.Zero)
+            {
+                int error = Marshal.GetLastWin32Error();
+                string operation = message == 0x400 ? DescribeIpc(command) : message == 0x111 ? "WM_COMMAND " + argument : "mensagem " + message;
+                string reason = error == 0 ? "timeout ou janela do player substituída" :
+                    "erro Win32 " + error + ": " + new System.ComponentModel.Win32Exception(error).Message;
+                throw new InvalidOperationException("O WACUP não respondeu a " + operation + " (" + reason + ").");
+            }
+            return result;
         }
-        return result;
     }
 
     private static string DescribeIpc(int command)
